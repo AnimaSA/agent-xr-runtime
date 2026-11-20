@@ -75,6 +75,22 @@ Launcher:
 
 No registry writes or machine-wide runtime changes occur.
 
+### Start head position and LOCAL anchoring
+
+Before any timeline runs, the head rests at `0,1.65,0` in floor coordinates. Set `AGENTXR_START_HEAD_POSITION` to `"x,y,z"` (meters, canonical OpenXR floor coordinates) in the launching environment to start it elsewhere. The runtime reads it once per process; an absent, malformed, or non-finite value (or any component above `10000` in magnitude) keeps the default.
+
+By default `LOCAL` (and `LOCAL_FLOOR`, its floor-level twin) is anchored at the session-start head pose, as the OpenXR spec describes, so a different start position alone looks the same to an application using those spaces. Some runtimes, SteamVR among them, keep `LOCAL` fixed to the play area instead. Set `AGENTXR_LOCAL_SPACE_ANCHOR=stage` to model that: `LOCAL` sits over the floor-space origin with identity orientation (start-head height kept), and `LOCAL_FLOOR` at the origin itself. Together the two variables model a headset that boots away from the play-space centre on such a runtime.
+
+The launcher and `launch_editor` pass both through to the child unchanged, so set them in the shell that runs the launcher:
+
+```powershell
+$env:AGENTXR_START_HEAD_POSITION = "1.2,1.65,-0.8"
+$env:AGENTXR_LOCAL_SPACE_ANCHOR = "stage"
+./dist/launch-agentxr-editor.ps1 -ShortcutPath "C:/path/to/Editor.lnk"
+```
+
+Check the effective pose with `snapshot` before submitting a timeline: `tracking.head.position` reports it.
+
 AgentXR creates its compositor preview window when an XR session begins. Explicit session end disposes it immediately. One second without newly released swapchain content disposes the window; resubmitting stale layers does not keep a preview alive.
 
 Editor integrations that stop presentation without continuing to poll OpenXR events can resolve `agentxrRequestExitActiveSession` from already-loaded runtime DLL. Calling this optional C ABI export stops presentation immediately and returns active session to restartable `XR_SESSION_STATE_READY`; standard `xrRequestExitSession` keeps normal `XR_SESSION_STATE_STOPPING`/`xrEndSession` semantics.

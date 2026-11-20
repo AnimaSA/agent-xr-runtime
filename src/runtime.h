@@ -107,6 +107,7 @@ struct SimState
 };
 
 SimState DefaultSimState();
+bool IsLocalSpaceAnchoredToStage();
 XrPosef ToXrPose(const TrackedPose& pose);
 TrackedPose FromXrPose(const XrPosef& pose);
 

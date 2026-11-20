@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bcrypt.h>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -263,12 +264,85 @@ void MarkDead(XrSwapchain handle)
 
 } // namespace
 
+bool IsLocalSpaceAnchoredToStage()
+{
+	static const bool anchoredToStage = []() -> bool
+	{
+		char buffer[32];
+		const DWORD length = GetEnvironmentVariableA("AGENTXR_LOCAL_SPACE_ANCHOR", buffer, static_cast<DWORD>(sizeof(buffer)));
+		if (length == 0 || length >= sizeof(buffer))
+		{
+			return false;
+		}
+
+		const char* begin = buffer;
+		const char* end = buffer + length;
+		while (begin < end && (*begin == ' ' || *begin == '\t'))
+		{
+			++begin;
+		}
+		while (end > begin && (*(end - 1) == ' ' || *(end - 1) == '\t'))
+		{
+			--end;
+		}
+
+		const std::string trimmed(begin, end);
+		return _stricmp(trimmed.c_str(), "stage") == 0;
+	}();
+	return anchoredToStage;
+}
+
 SimState DefaultSimState()
 {
 	SimState state;
 	state.head.position = {0.0f, 1.65f, 0.0f};
 	state.leftGrip.position = {-0.25f, 1.20f, -0.35f};
 	state.rightGrip.position = {0.25f, 1.20f, -0.35f};
+
+	static const std::optional<Vec3> StartHeadPosition = []() -> std::optional<Vec3>
+	{
+		char buffer[128];
+		const DWORD length = GetEnvironmentVariableA("AGENTXR_START_HEAD_POSITION", buffer, static_cast<DWORD>(sizeof(buffer)));
+		if (length == 0 || length >= sizeof(buffer))
+		{
+			return std::nullopt;
+		}
+
+		float values[3] = {};
+		const char* cursor = buffer;
+		for (int index = 0; index < 3; ++index)
+		{
+			char* end = nullptr;
+			const float value = std::strtof(cursor, &end);
+			if (end == cursor || !std::isfinite(value) || std::fabs(value) > 10000.0f)
+			{
+				return std::nullopt;
+			}
+			values[index] = value;
+			cursor = end;
+			while (*cursor == ' ' || *cursor == '\t')
+			{
+				++cursor;
+			}
+			if (index < 2)
+			{
+				if (*cursor != ',')
+				{
+					return std::nullopt;
+				}
+				++cursor;
+			}
+		}
+		if (*cursor != '\0')
+		{
+			return std::nullopt;
+		}
+		return Vec3{values[0], values[1], values[2]};
+	}();
+	if (StartHeadPosition.has_value())
+	{
+		state.head.position = *StartHeadPosition;
+	}
 	return state;
 }
 
@@ -1207,6 +1281,13 @@ extern "C" AGENTXR_API XRAPI_ATTR XrResult XRAPI_CALL xrCreateSession(XrInstance
 		state->queue = binding->queue;
 		state->adapterLuid = suppliedLuid;
 		state->localOrigin = agentxr::ToXrPose(state->fallbackState.head);
+		if (agentxr::IsLocalSpaceAnchoredToStage())
+		{
+			// Runtimes such as SteamVR keep LOCAL fixed to the play area, not to where the headset was when the session began.
+			state->localOrigin.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+			state->localOrigin.position.x = 0.0f;
+			state->localOrigin.position.z = 0.0f;
+		}
 		state->localFloorOrigin = state->localOrigin;
 		state->localFloorOrigin.position.y = 0.0f;
 		state->stageOrigin = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
