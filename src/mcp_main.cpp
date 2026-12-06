@@ -492,7 +492,7 @@ Json CallXr(const Json& arguments, RuntimeConnection& connection)
 	{
 		connection.Close();
 		const Json closedError = agentxr::protocol::Error("runtime_closed", "runtime endpoint closed connection");
-		if (action != "get_report" || !hasValidSessionGeneration)
+		if ((action != "get_report" && action != "get_captures") || !hasValidSessionGeneration)
 		{
 			return ToolFailure(closedError);
 		}
@@ -555,7 +555,7 @@ Json HandleRpc(const Json& request, RuntimeConnection& connection, bool& respond
 		Json properties = Json::object();
 		properties["action"] = Json::object();
 		properties["action"]["type"] = "string";
-		properties["action"]["enum"] = Json::array({"list_processes", "launch_editor", "snapshot", "submit_timeline", "get_report", "cancel_timeline", "capture"});
+		properties["action"]["enum"] = Json::array({"list_processes", "launch_editor", "snapshot", "submit_timeline", "get_report", "get_captures", "cancel_timeline", "capture"});
 		properties["processId"] = Json{{"type", "integer"}};
 		properties["instanceId"] = Json{{"type", "string"}};
 		properties["sessionGeneration"] = Json{{"type", "integer"}};
@@ -567,6 +567,7 @@ Json HandleRpc(const Json& request, RuntimeConnection& connection, bool& respond
 		properties["expectedProjectPath"] = Json{{"type", "string"}};
 		properties["runtimeManifestPath"] = Json{{"type", "string"}};
 		properties["timeline"] = Json{{"type", "object"}};
+		properties["captureDirectory"] = Json{{"type", "string"}, {"description", "submit_timeline: absolute root for timeline.captures PNGs; default %TEMP%/AgentXR/captures"}};
 		Json inputSchema = Json::object();
 		inputSchema["type"] = "object";
 		inputSchema["properties"] = std::move(properties);

@@ -13,7 +13,7 @@ AgentXR does not replace the machine-wide OpenXR runtime. Launch helpers set `XR
 - `LOCAL`, `STAGE`, `VIEW`, and `LOCAL_FLOOR_EXT` spaces
 - Binding validation for nine OpenXR 1.0 core interaction profiles; input emulation for `/interaction_profiles/oculus/touch_controller`
 - Boolean, float, vector2, pose, and haptic actions
-- Deterministic schema-version-1 timelines
+- Deterministic schema-version-1 timelines with optional in-runtime scheduled captures
 - Local named-pipe control, MCP orchestration, frame reports, and PNG capture
 
 `XR_EXT_hand_tracking` is exposed with hand joints always inactive (controllers are held). `XR_EXT_eye_gaze_interaction` is exposed with `supportsEyeGazeInteraction` false.
@@ -131,14 +131,15 @@ Server exposes one `xr` tool with actions:
 | `list_processes` | none | Discover AgentXR runtime endpoints. |
 | `launch_editor` | `shortcutPath` | Launch shortcut target with AgentXR. Optional `expectedProjectPath`, `runtimeManifestPath`. |
 | `snapshot` | `processId`, `instanceId`, `sessionGeneration` | Read coherent runtime/session/frame/action state. |
-| `submit_timeline` | `processId`, `instanceId`, `sessionGeneration`, `timeline` | Validate and start complete timeline. |
+| `submit_timeline` | `processId`, `instanceId`, `sessionGeneration`, `timeline` | Validate and start complete timeline. Optional absolute `captureDirectory` for scheduled captures. |
 | `get_report` | `processId`, `instanceId`, `sessionGeneration`, `timelineId` | Read bounded report pages. Optional `cursor`, `limit`. |
+| `get_captures` | `processId`, `instanceId`, `sessionGeneration`, `timelineId` | Read the timeline's scheduled-capture records without frame pages. |
 | `cancel_timeline` | `processId`, `instanceId`, `sessionGeneration`, `timelineId` | Cancel named active timeline. |
 | `capture` | `processId`, `instanceId`, `sessionGeneration` | Capture fresh composited stereo PNG. Optional `afterFrameId`. |
 
 `list_processes` returns `sessionGeneration`, `sessionRunning`, and `sessionState` for each runtime. With no running session, `sessionGeneration` is `0` and `sessionRunning` is `false`; `sessionState` remains present. Session-bound actions require a nonzero active generation. Every successful `xrBeginSession` allocates a new generation, including restarts on the same session handle. Bind calls to the exact `processId`, `instanceId`, and active generation. Refresh discovery and snapshot after a restart; stale generations are rejected.
 
-Submitted timelines continue after an MCP disconnect, which releases the mutation lease but does not cancel the run. Only `get_report` retries a transport disconnect, once, with the unchanged request and only after confirming the same bound PID, process creation time, instance ID, and active session generation. Mutating actions and structured runtime errors are not retried. Session/runtime teardown still neutralizes inputs.
+Submitted timelines continue after an MCP disconnect, which releases the mutation lease but does not cancel the run. Only `get_report` and `get_captures` retry a transport disconnect, once, with the unchanged request and only after confirming the same bound PID, process creation time, instance ID, and active session generation. Mutating actions and structured runtime errors are not retried. Session/runtime teardown still neutralizes inputs.
 
 `launch_editor` materializes temporary manifest with absolute runtime DLL path. Prefer it over setting environment manually when MCP owns launch.
 
@@ -193,6 +194,8 @@ Pose model:
 - `xrLocateSpace` reports real linear and angular velocity of the located space relative to the base space (central difference of the exact evaluator over ±0.5 ms). Velocity validity flags are set only when velocity is computed.
 - Oculus Touch cannot press, pull, or deflect a control without touching it. Effective touch is authored touch OR implied touch: trigger value above zero implies trigger touch; an `a`, `b`, `x`, or `y` click implies that button's touch; a thumbstick click or nonzero deflection implies thumbstick touch.
 
+Optional root `captures` (at most 64) schedules stills at timeline time: `[{"timeSeconds": 0.42, "label": "swing_peak"}]`. Each is taken on the first composited frame whose display time minus timeline start reaches `timeSeconds`: the GPU copy rides that frame's composition and a worker thread encodes the PNG, so frame submission never waits on encoding. Files go to `<captureDirectory or %TEMP%/AgentXR/captures>/p<pid>-g<generation>-t<timelineId>/NN-<label>.png`, each with a `.json` sidecar holding the `capture` metadata plus label, requested and actual timeline time; `captures.json` follows once every point settles. `get_captures` and `get_report` list each point's `status` (`pending`, `capturing`, `encoding`, `written`, `failed`, `missed`), frame ID, display time, `delayMs`, paths, error, and `followingFrame.missedPeriods` (nonzero when the next frame missed a display period). At most 8 captures encode at once; a tighter burst fails the extra points as `capture encoder backlog`. Points not reached before the run ends or is canceled are `missed`.
+
 See `examples/neutral.json`, `examples/motion-and-input.json`, `examples/tracking-recovery.json`, and `examples/focus-recovery.json`.
 
 ## Device calibration
@@ -229,6 +232,7 @@ Runtime loads the profile in `xrCreateInstance` from the file named by the `AGEN
 ./dist/agent-xr-smoke.exe --runtime ./dist/agent-xr.json --scenario unreal-action-setup
 ./dist/agent-xr-smoke.exe --runtime ./dist/agent-xr.json --scenario report-lifetime
 ./dist/agent-xr-smoke.exe --runtime ./dist/agent-xr.json --scenario capture-wait
+./dist/agent-xr-smoke.exe --runtime ./dist/agent-xr.json --scenario scheduled-captures
 ./dist/agent-xr-smoke.exe --runtime ./dist/agent-xr.json --scenario idle-client-shutdown
 ./dist/agent-xr-smoke.exe --runtime ./dist/agent-xr.json --scenario openxr-11
 ```
@@ -245,6 +249,7 @@ The smoke scenarios check:
 - `session-restart` checks inactive discovery (`sessionGeneration: 0`, `sessionRunning: false`, and `sessionState` present) and confirms a prior-generation binding is rejected after restarting the same session handle.
 - `report-lifetime` inserts a 60 ms stall during the run, then checks exact report equality after another 60 ms pause and ten live frames. Snapshot IDs and fresh captures advance; the later capture has `timelineId: 0`.
 - `capture-wait` starts capture after a known frame and confirms it waits for a fresh completed frame's finalized record, then decodes the expected red/blue eye pixels without an early timeout or stale-frame fallback.
+- `scheduled-captures` rejects malformed capture lists and relative directories, then checks that each point lands on the first composited frame at or after its time (two same-time points share one frame), that PNG, sidecar, and manifest match the report, and that a canceled run reports its unreached point as `missed`.
 - `idle-client-shutdown` leaves a Control connection idle during session and instance teardown. Server-side control reads observe shutdown cancellation, so `xrDestroyInstance` completes without requiring the client to disconnect.
 - Nine fault-injected cases exercise the installed MCP reconnect path's single `get_report` retry and identity guards.
 

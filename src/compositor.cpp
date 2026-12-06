@@ -5,8 +5,10 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace agentxr
@@ -543,6 +545,8 @@ void Compositor::DestroyPresentationLocked(bool windowAlreadyClosed)
 }
 void Compositor::Shutdown()
 {
+	// The worker takes the session mutex; callers of Shutdown hold neither it nor the compositor mutex.
+	StopCaptureWorker();
 	std::lock_guard lock(mutex);
 	DestroyPresentationLocked();
 	StopWindowHost();
@@ -881,7 +885,7 @@ bool Compositor::PrepareSwapchainDestroy(Swapchain& swapchain, bool forceReset)
 	return swapchain.acquiredIndices.empty() && swapchain.waitedIndices.empty();
 }
 
-XrResult Compositor::Compose(const XrFrameEndInfo& endInfo, uint64_t frameId, CompositionResult& result)
+XrResult Compositor::Compose(const XrFrameEndInfo& endInfo, uint64_t frameId, CompositionResult& result, bool captureRequested)
 {
 	result = {};
 	std::lock_guard lock(mutex);
@@ -1138,6 +1142,21 @@ XrResult Compositor::Compose(const XrFrameEndInfo& endInfo, uint64_t frameId, Co
 		Transition(commandList.Get(), image->resource.Get(), image->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		image->state = D3D12_RESOURCE_STATE_RENDER_TARGET;
 	}
+	Microsoft::WRL::ComPtr<ID3D12Resource> captureBuffer;
+	if (captureRequested && AcquireCaptureBufferLocked(captureBuffer, result.captureError))
+	{
+		// Copy inside this frame's command list: the fence wait below already covers it, and the PNG encode runs on the worker.
+		Transition(commandList.Get(), output.Get(), outputState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		outputState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		D3D12_TEXTURE_COPY_LOCATION captureSource{};
+		captureSource.pResource = output.Get();
+		captureSource.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		D3D12_TEXTURE_COPY_LOCATION captureDestination{};
+		captureDestination.pResource = captureBuffer.Get();
+		captureDestination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		captureDestination.PlacedFootprint = captureFootprint;
+		commandList->CopyTextureRegion(&captureDestination, 0, 0, 0, &captureSource, nullptr);
+	}
 	const UINT backIndex = windowSwapchain->GetCurrentBackBufferIndex();
 	ID3D12Resource* backBuffer = windowBuffers[backIndex].Get();
 	Transition(commandList.Get(), backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1148,9 +1167,15 @@ XrResult Compositor::Compose(const XrFrameEndInfo& endInfo, uint64_t frameId, Co
 	if (!SubmitAndSignal(frameId))
 	{
 		deviceLost = true;
+		if (captureBuffer != nullptr)
+		{
+			ReleaseCaptureBuffer(std::move(captureBuffer));
+			result.captureError = "compositor submission failed";
+		}
 		return XR_ERROR_RUNTIME_FAILURE;
 	}
 	result.composed = true;
+	result.captureBuffer = std::move(captureBuffer);
 	const uint64_t signal = nextFence - 1;
 	for (uint32_t touchedIndex = 0; touchedIndex < touchedCount; ++touchedIndex)
 	{
@@ -1169,21 +1194,16 @@ XrResult Compositor::Compose(const XrFrameEndInfo& endInfo, uint64_t frameId, Co
 	return XR_SUCCESS;
 }
 
-bool Compositor::EncodePng(std::vector<uint8_t>& png)
+namespace
 {
-	if (readback == nullptr || constantData == nullptr || readbackRowPitch == 0 || readbackHeight == 0)
-	{
-		return false;
-	}
-	void* mapped = nullptr;
-	if (FAILED(readback->Map(0, nullptr, &mapped)) || mapped == nullptr)
-	{
-		return false;
-	}
+// Encodes a 2048-wide RGBA8 readback image to PNG with WIC. Caller owns the mapping.
+bool EncodeRgbaPng(const void* pixels, UINT rowPitch, UINT height, std::vector<uint8_t>& png)
+{
 	const HRESULT initResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 	const bool uninitialize = SUCCEEDED(initResult);
 	bool success = false;
 	{
+		BYTE* mapped = static_cast<BYTE*>(const_cast<void*>(pixels));
 		Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
 		Microsoft::WRL::ComPtr<IStream> stream;
 		Microsoft::WRL::ComPtr<IWICBitmapEncoder> encoder;
@@ -1196,17 +1216,17 @@ bool Compositor::EncodePng(std::vector<uint8_t>& png)
 			success = SUCCEEDED(frame->SetPixelFormat(&format));
 			if (success)
 			{
-				const UINT bufferSize = readbackRowPitch * readbackHeight;
+				const UINT bufferSize = rowPitch * height;
 				if (IsEqualGUID(format, GUID_WICPixelFormat32bppRGBA))
 				{
-					success = SUCCEEDED(frame->WritePixels(readbackHeight, readbackRowPitch, bufferSize, reinterpret_cast<BYTE*>(mapped)));
+					success = SUCCEEDED(frame->WritePixels(height, rowPitch, bufferSize, mapped));
 				}
 				else
 				{
 					Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
 					Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
 					BOOL canConvert = FALSE;
-					success = SUCCEEDED(factory->CreateBitmapFromMemory(2048, readbackHeight, GUID_WICPixelFormat32bppRGBA, readbackRowPitch, bufferSize, reinterpret_cast<BYTE*>(mapped), &bitmap)) && SUCCEEDED(factory->CreateFormatConverter(&converter)) && SUCCEEDED(converter->CanConvert(GUID_WICPixelFormat32bppRGBA, format, &canConvert)) && canConvert && SUCCEEDED(converter->Initialize(bitmap.Get(), format, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) && SUCCEEDED(frame->WriteSource(converter.Get(), nullptr));
+					success = SUCCEEDED(factory->CreateBitmapFromMemory(2048, height, GUID_WICPixelFormat32bppRGBA, rowPitch, bufferSize, mapped, &bitmap)) && SUCCEEDED(factory->CreateFormatConverter(&converter)) && SUCCEEDED(converter->CanConvert(GUID_WICPixelFormat32bppRGBA, format, &canConvert)) && canConvert && SUCCEEDED(converter->Initialize(bitmap.Get(), format, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) && SUCCEEDED(frame->WriteSource(converter.Get(), nullptr));
 				}
 				if (success)
 				{
@@ -1231,12 +1251,284 @@ bool Compositor::EncodePng(std::vector<uint8_t>& png)
 			}
 		}
 	}
-	readback->Unmap(0, nullptr);
 	if (uninitialize)
 	{
 		CoUninitialize();
 	}
 	return success;
+}
+
+bool WriteFileBytes(const std::filesystem::path& path, const void* data, size_t size, std::string& error)
+{
+	std::error_code directoryError;
+	std::filesystem::create_directories(path.parent_path(), directoryError);
+	if (directoryError)
+	{
+		error = "cannot create capture directory: " + directoryError.message();
+		return false;
+	}
+	std::ofstream file(path, std::ios::binary | std::ios::trunc);
+	if (!file)
+	{
+		error = "cannot open " + protocol::Utf8FromWide(path.wstring());
+		return false;
+	}
+	file.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+	file.close();
+	if (!file)
+	{
+		error = "cannot write " + protocol::Utf8FromWide(path.wstring());
+		return false;
+	}
+	return true;
+}
+} // namespace
+
+protocol::Json CaptureFrameMetadata(const FrameRecord& frame, uint64_t sessionGeneration, XrTime captureTimestamp)
+{
+	return {{"frameId", frame.id}, {"sessionGeneration", sessionGeneration}, {"timelineId", frame.timelineId}, {"displayTime", frame.displayTime}, {"layerCount", frame.layerCount}, {"ended", frame.ended}, {"composed", frame.composed}, {"composeResult", frame.composeResult}, {"presentAttempted", frame.presentAttempted}, {"presented", frame.presented}, {"presentResult", frame.presentResult}, {"presentOccluded", frame.presentOccluded}, {"presentStillDrawing", frame.presentStillDrawing}, {"captureTimestamp", captureTimestamp}, {"width", 2048}, {"height", 1024}};
+}
+
+bool Compositor::EncodePng(std::vector<uint8_t>& png)
+{
+	if (readback == nullptr || constantData == nullptr || readbackRowPitch == 0 || readbackHeight == 0)
+	{
+		return false;
+	}
+	void* mapped = nullptr;
+	if (FAILED(readback->Map(0, nullptr, &mapped)) || mapped == nullptr)
+	{
+		return false;
+	}
+	const bool success = EncodeRgbaPng(mapped, readbackRowPitch, readbackHeight, png);
+	readback->Unmap(0, nullptr);
+	return success;
+}
+
+bool Compositor::CreateCaptureBufferLocked(Microsoft::WRL::ComPtr<ID3D12Resource>& buffer)
+{
+	if (device == nullptr)
+	{
+		return false;
+	}
+	if (captureBufferSize == 0)
+	{
+		const D3D12_RESOURCE_DESC description = TextureDesc(DXGI_FORMAT_R8G8B8A8_UNORM, 2048, 1024, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		UINT64 rowSize = 0;
+		device->GetCopyableFootprints(&description, 0, 1, 0, &captureFootprint, &captureRows, &rowSize, &captureBufferSize);
+		if (captureBufferSize == 0)
+		{
+			return false;
+		}
+	}
+	D3D12_HEAP_PROPERTIES heap{};
+	heap.Type = D3D12_HEAP_TYPE_READBACK;
+	const D3D12_RESOURCE_DESC description = BufferDesc(captureBufferSize);
+	return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)));
+}
+
+// Requires the compositor mutex (device access); takes captureMutex for the pool.
+bool Compositor::AcquireCaptureBufferLocked(Microsoft::WRL::ComPtr<ID3D12Resource>& buffer, std::string& error)
+{
+	{
+		std::lock_guard captureLock(captureMutex);
+		if (!freeCaptureBuffers.empty())
+		{
+			buffer = std::move(freeCaptureBuffers.back());
+			freeCaptureBuffers.pop_back();
+			++captureBuffersOutstanding;
+			return true;
+		}
+		if (captureBuffersOutstanding >= kMaxCaptureBuffers)
+		{
+			error = "capture encoder backlog: " + std::to_string(captureBuffersOutstanding) + " captures still encoding";
+			return false;
+		}
+		++captureBuffersOutstanding;
+	}
+	if (!CreateCaptureBufferLocked(buffer))
+	{
+		std::lock_guard captureLock(captureMutex);
+		--captureBuffersOutstanding;
+		error = "capture readback buffer allocation failed";
+		return false;
+	}
+	return true;
+}
+
+void Compositor::ReserveCaptureBuffers(size_t count)
+{
+	std::lock_guard lock(mutex);
+	if (!initialized || deviceLost)
+	{
+		return;
+	}
+	count = std::min(count, kMaxCaptureBuffers);
+	while (true)
+	{
+		{
+			std::lock_guard captureLock(captureMutex);
+			if (freeCaptureBuffers.size() >= count || freeCaptureBuffers.size() + captureBuffersOutstanding >= kMaxCaptureBuffers)
+			{
+				return;
+			}
+		}
+		Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+		if (!CreateCaptureBufferLocked(buffer))
+		{
+			return;
+		}
+		std::lock_guard captureLock(captureMutex);
+		freeCaptureBuffers.push_back(std::move(buffer));
+	}
+}
+
+void Compositor::ReleaseCaptureBuffer(Microsoft::WRL::ComPtr<ID3D12Resource> buffer)
+{
+	std::lock_guard captureLock(captureMutex);
+	if (captureBuffersOutstanding > 0)
+	{
+		--captureBuffersOutstanding;
+	}
+	// Keep two idle buffers warm; drop the rest so a capture burst does not pin readback memory.
+	if (buffer != nullptr && freeCaptureBuffers.size() < 2 && !captureStopping)
+	{
+		freeCaptureBuffers.push_back(std::move(buffer));
+	}
+}
+
+bool Compositor::QueueCaptureJob(CaptureJob job)
+{
+	std::lock_guard captureLock(captureMutex);
+	const auto reject = [&]()
+	{
+		if (job.buffer != nullptr && captureBuffersOutstanding > 0)
+		{
+			--captureBuffersOutstanding;
+		}
+		return false;
+	};
+	if (captureStopping)
+	{
+		// During shutdown the worker drains the queue before it exits; accept follow-up work (manifests) only while it still runs.
+		if (!captureWorkerRunning) return reject();
+	}
+	else if (!captureThread.joinable())
+	{
+		try
+		{
+			captureThread = std::thread(&Compositor::CaptureWorkerLoop, this);
+			captureWorkerRunning = true;
+		}
+		catch (...)
+		{
+			return reject();
+		}
+	}
+	captureQueue.push_back(std::move(job));
+	captureCv.notify_one();
+	return true;
+}
+
+void Compositor::CaptureWorkerLoop()
+{
+	const HRESULT initResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	while (true)
+	{
+		CaptureJob job;
+		{
+			std::unique_lock captureLock(captureMutex);
+			captureCv.wait(captureLock, [this] { return captureStopping || !captureQueue.empty(); });
+			if (captureQueue.empty())
+			{
+				captureWorkerRunning = false;
+				break;
+			}
+			job = std::move(captureQueue.front());
+			captureQueue.pop_front();
+		}
+		RunCaptureJob(job);
+	}
+	if (SUCCEEDED(initResult))
+	{
+		CoUninitialize();
+	}
+}
+
+void Compositor::RunCaptureJob(CaptureJob& job)
+{
+	if (!job.manifestPath.empty())
+	{
+		std::string error;
+		const std::string body = job.manifest.dump(2);
+		WriteFileBytes(job.manifestPath, body.data(), body.size(), error);
+		return;
+	}
+	std::vector<uint32_t> indices;
+	for (const CaptureTarget& target : job.targets) indices.push_back(target.index);
+	LARGE_INTEGER frequency{};
+	LARGE_INTEGER started{};
+	QueryPerformanceFrequency(&frequency);
+	QueryPerformanceCounter(&started);
+	std::vector<uint8_t> png;
+	std::string error;
+	bool success = false;
+	void* mapped = nullptr;
+	if (job.buffer != nullptr && SUCCEEDED(job.buffer->Map(0, nullptr, &mapped)) && mapped != nullptr)
+	{
+		success = EncodeRgbaPng(mapped, captureFootprint.Footprint.RowPitch, captureRows, png);
+		job.buffer->Unmap(0, nullptr);
+		if (!success) error = "PNG encode failed";
+	}
+	else
+	{
+		error = "capture readback map failed";
+	}
+	ReleaseCaptureBuffer(std::move(job.buffer));
+	LARGE_INTEGER encoded{};
+	QueryPerformanceCounter(&encoded);
+	const int64_t encodeMicros = frequency.QuadPart > 0 ? (encoded.QuadPart - started.QuadPart) * 1000000 / frequency.QuadPart : 0;
+	for (CaptureTarget& target : job.targets)
+	{
+		if (!success) break;
+		if (!WriteFileBytes(target.pngPath, png.data(), png.size(), error))
+		{
+			success = false;
+			break;
+		}
+		target.metadata["binaryLength"] = png.size();
+		target.metadata["encodeMicros"] = encodeMicros;
+		const std::string sidecar = target.metadata.dump(2);
+		if (!WriteFileBytes(target.metadataPath, sidecar.data(), sidecar.size(), error))
+		{
+			success = false;
+			break;
+		}
+	}
+	session.CompleteScheduledCapture(job.timelineId, indices, success, error, success ? png.size() : 0, encodeMicros);
+}
+
+void Compositor::StopCaptureWorker()
+{
+	std::thread worker;
+	{
+		std::lock_guard captureLock(captureMutex);
+		captureStopping = true;
+		worker = std::move(captureThread);
+	}
+	captureCv.notify_all();
+	if (worker.joinable())
+	{
+		worker.join();
+	}
+	std::lock_guard captureLock(captureMutex);
+	for (CaptureJob& job : captureQueue)
+	{
+		job.buffer.Reset();
+	}
+	captureQueue.clear();
+	freeCaptureBuffers.clear();
+	captureBuffersOutstanding = 0;
 }
 
 XrResult Compositor::Capture(uint64_t afterFrameId, protocol::Json& metadata, std::vector<uint8_t>& png, uint32_t timeoutMs)
@@ -1279,7 +1571,8 @@ XrResult Compositor::Capture(uint64_t afterFrameId, protocol::Json& metadata, st
 	Transition(commandList.Get(), output.Get(), outputState, D3D12_RESOURCE_STATE_RENDER_TARGET);
 	outputState = D3D12_RESOURCE_STATE_RENDER_TARGET;
 	if (!SubmitAndSignal(0) || !EncodePng(png)) return XR_ERROR_RUNTIME_FAILURE;
-	metadata = {{"frameId", frameRecord->id}, {"sessionGeneration", session.sessionGeneration}, {"timelineId", frameRecord->timelineId}, {"displayTime", frameRecord->displayTime}, {"layerCount", frameRecord->layerCount}, {"ended", frameRecord->ended}, {"composed", frameRecord->composed}, {"composeResult", frameRecord->composeResult}, {"presentAttempted", frameRecord->presentAttempted}, {"presented", frameRecord->presented}, {"presentResult", frameRecord->presentResult}, {"presentOccluded", frameRecord->presentOccluded}, {"presentStillDrawing", frameRecord->presentStillDrawing}, {"captureTimestamp", session.instance->clock.Now()}, {"width", 2048}, {"height", 1024}, {"binaryLength", png.size()}};
+	metadata = CaptureFrameMetadata(*frameRecord, session.sessionGeneration, session.instance->clock.Now());
+	metadata["binaryLength"] = png.size();
 	return XR_SUCCESS;
 }
 

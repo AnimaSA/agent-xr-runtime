@@ -4257,6 +4257,330 @@ int RunPoseModel(const std::wstring& runtimeManifest, const std::filesystem::pat
 	return client.End() ? 0 : 1;
 }
 
+bool ReadFileBytes(const std::filesystem::path& path, std::vector<uint8_t>& bytes)
+{
+	std::ifstream file(path, std::ios::binary);
+	if (!file)
+	{
+		return false;
+	}
+	bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+	return true;
+}
+
+bool SubmitTimelineRequest(Control& control, const Json& timeline, const Json& captureDirectory, uint64_t& timelineId, std::string& errorCode)
+{
+	Json request = control.Identity();
+	request["op"] = "submit_timeline";
+	request["timeline"] = timeline;
+	if (!captureDirectory.is_null())
+	{
+		request["captureDirectory"] = captureDirectory;
+	}
+	agentxr::protocol::PipeFrame response;
+	if (!control.Request(request, response))
+	{
+		errorCode = "transport";
+		return false;
+	}
+	if (!response.message.value("ok", false))
+	{
+		errorCode = response.message.value("error", Json::object()).value("code", std::string{});
+		return false;
+	}
+	timelineId = response.message.value("result", Json::object()).value("timelineId", 0ull);
+	return timelineId != 0;
+}
+
+bool GetCaptures(Control& control, uint64_t timelineId, Json& result)
+{
+	Json request = control.Identity();
+	request["op"] = "get_captures";
+	request["timelineId"] = timelineId;
+	agentxr::protocol::PipeFrame response;
+	if (!control.Request(request, response) || !response.message.value("ok", false) || !response.message.contains("result"))
+	{
+		return false;
+	}
+	result = response.message.at("result");
+	return true;
+}
+
+// Renders frames until get_captures reports every point settled and the manifest file exists.
+// quietFrames are rendered first without control traffic, so frame pacing during the run reflects the runtime alone.
+bool RunUntilCapturesSettled(OpenXR& client, Control& control, uint64_t timelineId, Json& captures, std::string_view phase, uint32_t quietFrames = 0)
+{
+	uint32_t frames = 0;
+	while (frames < quietFrames)
+	{
+		if (!client.Frame(true, frames))
+		{
+			std::cerr << phase << ": quiet Frame failed after " << frames << " frames" << std::endl;
+			return false;
+		}
+	}
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+	while (std::chrono::steady_clock::now() < deadline)
+	{
+		if (!client.Frame(true, frames))
+		{
+			std::cerr << phase << ": Frame failed after " << frames << " frames\n";
+			return false;
+		}
+		bool pressed = false;
+		if (!client.Sync(pressed))
+		{
+			std::cerr << phase << ": Sync failed\n";
+			return false;
+		}
+		if (!GetCaptures(control, timelineId, captures))
+		{
+			std::cerr << phase << ": get_captures failed\n";
+			return false;
+		}
+		const Json summary = captures.value("captureSummary", Json::object());
+		if (summary.value("settled", false) && captures.contains("captureManifest") && std::filesystem::exists(std::filesystem::path(agentxr::protocol::WideFromUtf8(captures.at("captureManifest").get<std::string>()))))
+		{
+			return true;
+		}
+	}
+	std::cerr << phase << ": captures did not settle within 8 seconds: " << captures.dump() << '\n';
+	return false;
+}
+
+int RunScheduledCaptures(OpenXR& client, Control& control, const std::filesystem::path& executable)
+{
+	const std::filesystem::path examplePath = ResolveExample(executable, "neutral");
+	Json base;
+	if (examplePath.empty() || !ReadJsonFile(examplePath, base))
+	{
+		std::cerr << "scheduled-captures: neutral example read failed\n";
+		return 1;
+	}
+	base["durationSeconds"] = 0.5;
+	base["interpolation"] = "step";
+	base["keyframes"] = Json::array({Json{{"timeSeconds", 0.5}, {"state", Json::object()}}});
+
+	std::error_code fsError;
+	const std::filesystem::path root = std::filesystem::temp_directory_path(fsError) / (L"agentxr-smoke-captures-" + std::to_wstring(GetCurrentProcessId()));
+	std::filesystem::remove_all(root, fsError);
+	const Json rootJson = agentxr::protocol::Utf8FromWide(root.wstring());
+
+	// Validation: every malformed capture list or directory is rejected before arming.
+	const std::vector<std::pair<const char*, Json>> invalidCaptures = {
+		{"time beyond duration", Json::array({Json{{"timeSeconds", 0.6}}})},
+		{"negative time", Json::array({Json{{"timeSeconds", -0.1}}})},
+		{"duplicate label", Json::array({Json{{"timeSeconds", 0.1}, {"label", "a"}}, Json{{"timeSeconds", 0.2}, {"label", "a"}}})},
+		{"unsafe label", Json::array({Json{{"timeSeconds", 0.1}, {"label", "../escape"}}})},
+		{"unknown field", Json::array({Json{{"timeSeconds", 0.1}, {"atMs", 100}}})},
+		{"not array", Json::object()}};
+	for (const auto& [name, captures] : invalidCaptures)
+	{
+		Json invalid = base;
+		invalid["captures"] = captures;
+		uint64_t ignored = 0;
+		std::string code;
+		if (SubmitTimelineRequest(control, invalid, rootJson, ignored, code) || code != "invalid_timeline")
+		{
+			std::cerr << "scheduled-captures: " << name << " expected invalid_timeline, got code=" << code << '\n';
+			return 1;
+		}
+	}
+	{
+		Json relative = base;
+		relative["captures"] = Json::array({Json{{"timeSeconds", 0.1}}});
+		uint64_t ignored = 0;
+		std::string code;
+		if (SubmitTimelineRequest(control, relative, Json("relative/dir"), ignored, code))
+		{
+			std::cerr << "scheduled-captures: relative captureDirectory was accepted\n";
+			return 1;
+		}
+	}
+
+	uint32_t frames = 0;
+	if (!client.Frame(true, frames))
+	{
+		std::cerr << "scheduled-captures: warm-up Frame failed\n";
+		return 1;
+	}
+
+	// Run 1: four points, two sharing one frame, one at time zero and one at the authored end.
+	Json timeline = base;
+	timeline["captures"] = Json::array({
+		Json{{"timeSeconds", 0.0}, {"label", "start"}},
+		Json{{"timeSeconds", 0.2}, {"label", "mid"}},
+		Json{{"timeSeconds", 0.2}, {"label", "mid_twin"}},
+		Json{{"timeSeconds", 0.5}, {"label", "end"}}});
+	uint64_t timelineId = 0;
+	std::string code;
+	if (!SubmitTimelineRequest(control, timeline, rootJson, timelineId, code))
+	{
+		std::cerr << "scheduled-captures: submit failed code=" << code << '\n';
+		return 1;
+	}
+	Json captures;
+	if (!RunUntilCapturesSettled(client, control, timelineId, captures, "scheduled-captures run", 60))
+	{
+		return 1;
+	}
+	Json report;
+	if (!control.Report(timelineId, report))
+	{
+		std::cerr << "scheduled-captures: Report failed\n";
+		return 1;
+	}
+	if (!report.contains("captures") || report.at("captures") != captures.at("captures"))
+	{
+		std::cerr << "scheduled-captures: get_report captures differ from get_captures\n";
+		return 1;
+	}
+	const Json& points = captures.at("captures");
+	if (!points.is_array() || points.size() != 4)
+	{
+		std::cerr << "scheduled-captures: expected 4 capture records, got " << points.dump() << '\n';
+		return 1;
+	}
+	const Json& reportFrames = report.at("frames");
+	const std::string expectedDirectory = agentxr::protocol::Utf8FromWide((root / (L"p" + std::to_wstring(GetCurrentProcessId()) + L"-g" + std::to_wstring(control.generation) + L"-t" + std::to_wstring(timelineId))).wstring());
+	if (captures.value("captureDirectory", std::string{}) != expectedDirectory)
+	{
+		std::cerr << "scheduled-captures: captureDirectory=" << captures.value("captureDirectory", std::string{}) << " expected " << expectedDirectory << '\n';
+		return 1;
+	}
+	for (const Json& point : points)
+	{
+		const std::string label = point.value("label", std::string{});
+		const std::string phase = "scheduled-captures[" + label + "]";
+		if (point.value("status", std::string{}) != "written")
+		{
+			std::cerr << phase << ": status=" << point.value("status", std::string{}) << " error=" << point.value("error", std::string{}) << '\n';
+			return 1;
+		}
+		const int64_t requested = point.value("requestedOffsetNs", int64_t{-1});
+		const uint64_t frameId = point.value("frameId", 0ull);
+		// The capture frame must be the first composed run frame whose timeline time reached the request.
+		uint64_t expectedFrame = 0;
+		for (const Json& frame : reportFrames)
+		{
+			const int64_t offset = frame.value("displayTime", int64_t{0}) - frame.value("timelineStart", int64_t{0});
+			if (frame.value("composed", false) && offset >= requested)
+			{
+				expectedFrame = frame.value("frameId", 0ull);
+				break;
+			}
+		}
+		if (frameId == 0 || frameId != expectedFrame)
+		{
+			std::cerr << phase << ": frameId=" << frameId << " expected first frame at or after request=" << expectedFrame << '\n';
+			return 1;
+		}
+		if (point.value("timelineTimeNs", int64_t{-1}) < requested || point.value("delayMs", -1.0) < 0.0)
+		{
+			std::cerr << phase << ": timeline time " << point.value("timelineTimeNs", int64_t{-1}) << " precedes request " << requested << '\n';
+			return 1;
+		}
+		if (!point.contains("followingFrame") || !point.at("followingFrame").is_object() || !point.at("followingFrame").at("missedPeriods").is_number_unsigned())
+		{
+			std::cerr << phase << ": followingFrame missing: " << point.dump() << '\n';
+			return 1;
+		}
+		const std::filesystem::path pngPath(agentxr::protocol::WideFromUtf8(point.value("path", std::string{})));
+		const std::filesystem::path metadataPath(agentxr::protocol::WideFromUtf8(point.value("metadataPath", std::string{})));
+		CaptureResult fileCapture;
+		Json sidecar;
+		if (!ReadFileBytes(pngPath, fileCapture.png) || fileCapture.png.size() != point.value("binaryLength", 0ull) || !ReadJsonFile(metadataPath, sidecar))
+		{
+			std::cerr << phase << ": PNG or sidecar unreadable or size mismatch: " << point.dump() << '\n';
+			return 1;
+		}
+		if (pngPath.parent_path() != std::filesystem::path(agentxr::protocol::WideFromUtf8(expectedDirectory)))
+		{
+			std::cerr << phase << ": PNG outside run directory: " << point.value("path", std::string{}) << '\n';
+			return 1;
+		}
+		if (sidecar.value("frameId", 0ull) != frameId || sidecar.value("label", std::string{}) != label || sidecar.value("timelineId", 0ull) != timelineId || sidecar.value("binaryLength", 0ull) != fileCapture.png.size() || sidecar.value("width", 0u) != 2048u || sidecar.value("height", 0u) != 1024u || sidecar.value("displayTime", int64_t{0}) != point.value("displayTime", int64_t{1}) || !sidecar.value("ended", false) || !sidecar.value("composed", false) || sidecar.value("sessionGeneration", 0ull) != control.generation)
+		{
+			std::cerr << phase << ": sidecar mismatch: " << sidecar.dump() << '\n';
+			return 1;
+		}
+		if (!ValidateRenderedCaptureMetadata(sidecar, phase + " sidecar"))
+		{
+			return 1;
+		}
+		std::vector<uint8_t> rgba;
+		if (!DecodeCapturePng(fileCapture, rgba) || !CheckCapturePixel(rgba, 512, 512, {255, 0, 0}, phase + " left eye") || !CheckCapturePixel(rgba, 1536, 512, {0, 0, 255}, phase + " right eye"))
+		{
+			return 1;
+		}
+		std::cout << phase << ": frame " << frameId << " delayMs=" << point.value("delayMs", 0.0) << " composeMicros=" << point.value("composeMicros", 0) << " encodeMicros=" << point.value("encodeMicros", 0) << " followingMissedPeriods=" << point.at("followingFrame").at("missedPeriods") << '\n';
+	}
+	uint32_t lateRunFrames = 0;
+	for (const Json& frame : reportFrames)
+	{
+		if (frame.value("missedPeriods", 0u) != 0) ++lateRunFrames;
+	}
+	// Timing is machine-dependent, so lateness is reported, not asserted; the run is rendered without control traffic.
+	std::cout << "scheduled-captures: run frames=" << reportFrames.size() << " withMissedPeriods=" << lateRunFrames << '\n';
+	if (points[1].value("frameId", 0ull) != points[2].value("frameId", 1ull))
+	{
+		std::cerr << "scheduled-captures: same-time points landed on different frames\n";
+		return 1;
+	}
+	Json manifest;
+	if (!ReadJsonFile(std::filesystem::path(agentxr::protocol::WideFromUtf8(captures.value("captureManifest", std::string{}))), manifest) || manifest.value("timelineId", 0ull) != timelineId || !manifest.contains("captures") || manifest.at("captures").size() != 4 || manifest.value("captureSummary", Json::object()).value("written", 0u) != 4u)
+	{
+		std::cerr << "scheduled-captures: manifest invalid: " << manifest.dump() << '\n';
+		return 1;
+	}
+
+	// Run 2: a cancel before the capture time reports the point as missed, never silently dropped.
+	Json canceled = base;
+	canceled["durationSeconds"] = 2.0;
+	canceled["keyframes"] = Json::array({Json{{"timeSeconds", 2.0}, {"state", Json::object()}}});
+	canceled["captures"] = Json::array({Json{{"timeSeconds", 1.5}, {"label", "never"}}});
+	uint64_t canceledId = 0;
+	if (!SubmitTimelineRequest(control, canceled, Json(nullptr), canceledId, code))
+	{
+		std::cerr << "scheduled-captures: canceled-run submit failed code=" << code << '\n';
+		return 1;
+	}
+	for (uint32_t index = 0; index < 5; ++index)
+	{
+		if (!client.Frame(true, frames))
+		{
+			std::cerr << "scheduled-captures: canceled-run Frame failed\n";
+			return 1;
+		}
+	}
+	if (!control.CancelTimeline(canceledId))
+	{
+		return 1;
+	}
+	Json missed;
+	if (!RunUntilCapturesSettled(client, control, canceledId, missed, "scheduled-captures cancel"))
+	{
+		return 1;
+	}
+	const Json& missedPoint = missed.at("captures").at(0);
+	if (missedPoint.value("status", std::string{}) != "missed" || missedPoint.value("error", std::string{}).find("canceled") == std::string::npos || missed.value("captureSummary", Json::object()).value("missed", 0u) != 1u)
+	{
+		std::cerr << "scheduled-captures: canceled point expected missed, got " << missed.dump() << '\n';
+		return 1;
+	}
+	const std::filesystem::path defaultRoot = std::filesystem::temp_directory_path(fsError) / L"AgentXR" / L"captures";
+	const std::filesystem::path missedDirectory(agentxr::protocol::WideFromUtf8(missed.value("captureDirectory", std::string{})));
+	if (missedDirectory.parent_path() != defaultRoot)
+	{
+		std::cerr << "scheduled-captures: default directory " << missed.value("captureDirectory", std::string{}) << " not under " << agentxr::protocol::Utf8FromWide(defaultRoot.wstring()) << '\n';
+		return 1;
+	}
+	std::filesystem::remove_all(missedDirectory, fsError);
+	std::filesystem::remove_all(root, fsError);
+	std::cout << "scheduled-captures: passed\n";
+	return 0;
+}
+
 int RunScenario(const std::wstring& runtimeManifest, const std::filesystem::path& executable, std::string_view scenarioName)
 {
 	OpenXR client;
@@ -4340,6 +4664,17 @@ int RunScenario(const std::wstring& runtimeManifest, const std::filesystem::path
 		}
 		return 0;
 	}
+	if (scenarioName == "scheduled-captures")
+	{
+		const int scheduledResult = RunScheduledCaptures(client, control, executable);
+		if (!client.End())
+		{
+			std::cerr << "scheduled-captures: End failed\n";
+			return 1;
+		}
+		return scheduledResult;
+	}
+
 	if (scenarioName == "capture-wait")
 	{
 		uint32_t frames = 0;
@@ -5622,7 +5957,7 @@ void PrintHelp()
 {
 	std::cerr << "usage: agent-xr-smoke.exe --runtime <manifest> [--scenario <name>] [--device-profile <path>]\n";
 	std::cerr << "device profile: --device-profile, else AGENTXR_DEVICE_PROFILE, else <exe dir>/test-fixtures/oculus-touch-controller.json\n";
-	std::cerr << "scenarios: lifecycle session-restart stereo-composition capture-wait idle-client-shutdown timeline-actions report-lifetime tracking-recovery invalid-input pipelined-swapchain pipelined-frame unreal-action-setup binding-contract focus-recovery inactive-controller pose-model openxr-11\n";
+	std::cerr << "scenarios: lifecycle session-restart stereo-composition capture-wait scheduled-captures idle-client-shutdown timeline-actions report-lifetime tracking-recovery invalid-input pipelined-swapchain pipelined-frame unreal-action-setup binding-contract focus-recovery inactive-controller pose-model openxr-11\n";
 }
 
 } // namespace
@@ -5706,7 +6041,7 @@ int wmain(int argc, wchar_t** argv)
 	{
 		return RunFidelityScenario(runtimeManifest, std::filesystem::path(argv[0]), scenarioName);
 	}
-	if (scenarioName == "stereo-composition" || scenarioName == "capture-wait" || scenarioName == "timeline-actions" || scenarioName == "report-lifetime" || scenarioName == "tracking-recovery" || scenarioName == "invalid-input" || scenarioName == "pipelined-swapchain" || scenarioName == "pipelined-frame")
+	if (scenarioName == "stereo-composition" || scenarioName == "capture-wait" || scenarioName == "scheduled-captures" || scenarioName == "timeline-actions" || scenarioName == "report-lifetime" || scenarioName == "tracking-recovery" || scenarioName == "invalid-input" || scenarioName == "pipelined-swapchain" || scenarioName == "pipelined-frame")
 	{
 		return RunScenario(runtimeManifest, std::filesystem::path(argv[0]), scenarioName);
 	}

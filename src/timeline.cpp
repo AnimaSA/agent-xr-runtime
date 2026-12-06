@@ -576,9 +576,72 @@ SimState EvaluateEpoch(const TimelineEpoch& epoch, int64_t offset)
 	return result;
 }
 
+bool ValidCaptureLabel(const std::string& label)
+{
+	if (label.empty() || label.size() > 64 || label.front() == '.')
+	{
+		return false;
+	}
+	for (const char character : label)
+	{
+		const bool allowed = (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9') || character == '_' || character == '-' || character == '.';
+		if (!allowed)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+// captures: [{"timeSeconds": 1.2, "label": "swing_peak"}]. Label is optional (defaults to capture<index>), filename-safe, and unique.
+bool ParseCapturePoints(const Json& value, int64_t durationNs, std::vector<CapturePoint>& result, std::string& error)
+{
+	if (!value.is_array() || value.size() > kMaxCapturePoints)
+	{
+		error = "captures must be array with at most " + std::to_string(kMaxCapturePoints) + " entries";
+		return false;
+	}
+	std::unordered_set<std::string> labels;
+	for (const Json& item : value)
+	{
+		if (!HasOnly(item, {"timeSeconds", "label"}, error))
+		{
+			error = "captures[" + std::to_string(result.size()) + "]: " + error;
+			return false;
+		}
+		CapturePoint point;
+		point.index = static_cast<uint32_t>(result.size());
+		if (!item.contains("timeSeconds") || !QuantizeSeconds(item.at("timeSeconds"), point.offsetNs, error) || point.offsetNs > durationNs)
+		{
+			error = "captures[" + std::to_string(point.index) + "]: timeSeconds must be within [0, durationSeconds]";
+			return false;
+		}
+		if (item.contains("label"))
+		{
+			if (!item.at("label").is_string() || !ValidCaptureLabel(item.at("label").get<std::string>()))
+			{
+				error = "captures[" + std::to_string(point.index) + "]: label must be 1-64 characters of A-Z a-z 0-9 _ - . and not start with .";
+				return false;
+			}
+			point.label = item.at("label").get<std::string>();
+		}
+		else
+		{
+			point.label = "capture" + std::to_string(point.index);
+		}
+		if (!labels.insert(point.label).second)
+		{
+			error = "captures[" + std::to_string(point.index) + "]: duplicate label " + point.label;
+			return false;
+		}
+		result.push_back(std::move(point));
+	}
+	return true;
+}
+
 std::shared_ptr<TimelineEpoch> CompileTimeline(const Json& input, std::string& error)
 {
-	if (!HasOnly(input, {"schemaVersion", "durationSeconds", "interpolation", "initial", "keyframes"}, error)) return {};
+	if (!HasOnly(input, {"schemaVersion", "durationSeconds", "interpolation", "initial", "keyframes", "captures"}, error)) return {};
 	if (!input.contains("schemaVersion") || !input.at("schemaVersion").is_number_integer() || input.at("schemaVersion").get<int>() != 1)
 	{
 		error = "schemaVersion must be 1";
@@ -644,8 +707,11 @@ std::shared_ptr<TimelineEpoch> CompileTimeline(const Json& input, std::string& e
 		error = "keyframes must not be empty";
 		return {};
 	}
+	std::vector<CapturePoint> captures;
+	if (input.contains("captures") && !ParseCapturePoints(input.at("captures"), durationNs, captures, error)) return {};
 	auto epoch = std::make_shared<TimelineEpoch>();
 	epoch->durationNs = durationNs;
+	epoch->captures = std::move(captures);
 	epoch->samples.push_back({0, Interpolation::Step, state});
 	for (const Keyframe& frame : keyframes)
 	{
@@ -915,21 +981,41 @@ bool Session::ActivatePendingTimeline(XrTime startTime)
 	fallbackState = activeEpoch->samples.front().state;
 	lastPublishedState = fallbackState;
 	lastSyncTime = 0;
-	report = {};
-	report.timelineId = activeEpoch->id;
-	report.status = "running";
+	report = NewReport(*activeEpoch, "running");
 	report.authoredStart = startTime;
-	report.plannedSamples = static_cast<uint32_t>(activeEpoch->samples.size());
-	report.framePeriod = 11111111;
 	return true;
 }
 
-XrResult Session::SubmitTimeline(const Json& timeline, uint64_t& timelineId, std::string& error)
+XrResult Session::SubmitTimeline(const Json& timeline, const std::string& captureRoot, uint64_t& timelineId, std::string& error)
 {
 	std::shared_ptr<TimelineEpoch> compiled = CompileTimeline(timeline, error);
 	if (compiled == nullptr)
 	{
 		return XR_ERROR_VALIDATION_FAILURE;
+	}
+	std::filesystem::path captureBase;
+	if (!compiled->captures.empty())
+	{
+		if (!captureRoot.empty())
+		{
+			captureBase = std::filesystem::path(protocol::WideFromUtf8(captureRoot));
+			if (captureBase.empty() || !captureBase.is_absolute())
+			{
+				error = "captureDirectory must be an absolute path";
+				return XR_ERROR_VALIDATION_FAILURE;
+			}
+		}
+		else
+		{
+			std::error_code tempError;
+			captureBase = std::filesystem::temp_directory_path(tempError);
+			if (tempError || captureBase.empty())
+			{
+				error = "temporary directory unavailable for captures";
+				return XR_ERROR_RUNTIME_FAILURE;
+			}
+			captureBase = captureBase / L"AgentXR" / L"captures";
+		}
 	}
 	std::lock_guard lock(mutex);
 	if (!running || closing || (state != XR_SESSION_STATE_VISIBLE && state != XR_SESSION_STATE_FOCUSED))
@@ -958,6 +1044,16 @@ XrResult Session::SubmitTimeline(const Json& timeline, uint64_t& timelineId, std
 	}
 	compiled->id = nextTimelineId++;
 	timelineId = compiled->id;
+	if (!compiled->captures.empty())
+	{
+		// Unique per process, session generation, and timeline; the encode worker creates it on first write.
+		const std::wstring runName = L"p" + std::to_wstring(GetCurrentProcessId()) + L"-g" + std::to_wstring(sessionGeneration) + L"-t" + std::to_wstring(timelineId);
+		compiled->captureDirectory = captureBase / runName;
+		if (compositor != nullptr)
+		{
+			compositor->ReserveCaptureBuffers(std::min<size_t>(compiled->captures.size(), 2));
+		}
+	}
 	// Running or still-owned frames require activation at the next frame boundary.
 	if (activeRun || hasOutstandingFrames)
 	{
@@ -986,11 +1082,7 @@ XrResult Session::SubmitTimeline(const Json& timeline, uint64_t& timelineId, std
 	fallbackState = activeEpoch->samples.front().state;
 	lastPublishedState = fallbackState;
 	lastSyncTime = 0;
-	report = {};
-	report.timelineId = activeEpoch->id;
-	report.status = "armed";
-	report.plannedSamples = static_cast<uint32_t>(activeEpoch->samples.size());
-	report.framePeriod = 11111111;
+	report = NewReport(*activeEpoch, "armed");
 	return XR_SUCCESS;
 }
 
@@ -1044,31 +1136,260 @@ protocol::Json Session::Snapshot() const
 	return result;
 }
 
-protocol::Json Session::ReportPage(uint64_t timelineId, size_t cursor, size_t limit) const
+RunReport* Session::FindReportLocked(uint64_t timelineId)
 {
-	std::lock_guard lock(mutex);
-	if (limit == 0 || limit > 1000) limit = 1000;
-	if (pendingEpoch != nullptr && pendingTimelineId == timelineId)
+	if (timelineId == 0)
 	{
-		RunReport pendingReport;
-		pendingReport.timelineId = pendingTimelineId;
-		pendingReport.status = "armed";
-		pendingReport.plannedSamples = static_cast<uint32_t>(pendingEpoch->samples.size());
-		pendingReport.framePeriod = 11111111;
-		return ReportJson(pendingReport, cursor, limit);
+		return nullptr;
 	}
 	if (report.timelineId == timelineId)
 	{
-		return ReportJson(report, cursor, limit);
+		return &report;
 	}
-	for (const auto& [id, completed] : completedReports)
+	for (auto& [id, completed] : completedReports)
 	{
 		if (id == timelineId)
 		{
-			return ReportJson(completed, cursor, limit);
+			return &completed;
 		}
 	}
+	return nullptr;
+}
+
+RunReport Session::NewReport(const TimelineEpoch& epoch, const char* status)
+{
+	RunReport run;
+	run.timelineId = epoch.id;
+	run.status = status;
+	run.plannedSamples = static_cast<uint32_t>(epoch.samples.size());
+	run.framePeriod = 11111111;
+	if (!epoch.captures.empty())
+	{
+		run.captureDirectory = protocol::Utf8FromWide(epoch.captureDirectory.wstring());
+		for (const CapturePoint& point : epoch.captures)
+		{
+			ScheduledCaptureRecord record;
+			record.index = point.index;
+			record.label = point.label;
+			record.requestedNs = point.offsetNs;
+			run.captures.push_back(std::move(record));
+		}
+	}
+	return run;
+}
+
+protocol::Json Session::ReportPage(uint64_t timelineId, size_t cursor, size_t limit)
+{
+	std::lock_guard lock(mutex);
+	if (limit == 0 || limit > 1000) limit = 1000;
+	SettleScheduledCapturesLocked();
+	if (pendingEpoch != nullptr && pendingTimelineId == timelineId)
+	{
+		const RunReport pendingReport = NewReport(*pendingEpoch, "armed");
+		Json result = ReportJson(pendingReport, cursor, limit);
+		result.update(CapturesJsonLocked(pendingReport));
+		return result;
+	}
+	if (const RunReport* found = FindReportLocked(timelineId))
+	{
+		Json result = ReportJson(*found, cursor, limit);
+		result.update(CapturesJsonLocked(*found));
+		return result;
+	}
 	return {{"status", "report_expired"}, {"timelineId", timelineId}};
+}
+
+protocol::Json Session::CapturesPage(uint64_t timelineId)
+{
+	std::lock_guard lock(mutex);
+	SettleScheduledCapturesLocked();
+	if (pendingEpoch != nullptr && pendingTimelineId == timelineId)
+	{
+		const RunReport pendingReport = NewReport(*pendingEpoch, "armed");
+		Json result = {{"timelineId", timelineId}, {"status", "armed"}};
+		result.update(CapturesJsonLocked(pendingReport));
+		return result;
+	}
+	if (const RunReport* found = FindReportLocked(timelineId))
+	{
+		Json result = {{"timelineId", timelineId}, {"status", found->status}, {"error", found->error}};
+		result.update(CapturesJsonLocked(*found));
+		return result;
+	}
+	return {{"status", "report_expired"}, {"timelineId", timelineId}};
+}
+
+namespace
+{
+bool CaptureTerminal(const ScheduledCaptureRecord& record)
+{
+	return record.status == "written" || record.status == "failed" || record.status == "missed";
+}
+
+const FrameRecord* FindFrame(const std::vector<FrameRecord>& frames, uint64_t frameId)
+{
+	const auto found = std::lower_bound(frames.begin(), frames.end(), frameId, [](const FrameRecord& frame, uint64_t id) { return frame.id < id; });
+	return found != frames.end() && found->id == frameId ? &*found : nullptr;
+}
+} // namespace
+
+void Session::SettleScheduledCapturesLocked()
+{
+	const auto settle = [this](RunReport& run)
+	{
+		if (run.captures.empty() || run.captureManifestQueued || run.status == "armed" || run.status == "running")
+		{
+			return;
+		}
+		if (std::none_of(run.captures.begin(), run.captures.end(), [](const ScheduledCaptureRecord& record) { return record.status == "pending"; }))
+		{
+			MaybeQueueCaptureManifestLocked(run);
+			return;
+		}
+		const auto outstanding = [&](const std::deque<uint64_t>& ids)
+		{
+			for (uint64_t id : ids)
+			{
+				const FrameRecord* frame = FindFrame(frames, id);
+				if (frame != nullptr && frame->timelineId == run.timelineId)
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		if (outstanding(waitedFrameIds) || outstanding(begunFrameIds))
+		{
+			return;
+		}
+		std::string reason = run.status == "completed" ? "timeline ended before a composited frame reached the capture time" : "timeline " + run.status + " before the capture time";
+		if (run.status != "completed" && !run.error.empty())
+		{
+			reason += ": " + run.error;
+		}
+		for (ScheduledCaptureRecord& record : run.captures)
+		{
+			if (record.status == "pending")
+			{
+				record.status = "missed";
+				record.error = reason;
+			}
+		}
+		MaybeQueueCaptureManifestLocked(run);
+	};
+	settle(report);
+	for (auto& [id, completed] : completedReports)
+	{
+		settle(completed);
+	}
+}
+
+void Session::MaybeQueueCaptureManifestLocked(RunReport& run)
+{
+	if (run.captures.empty() || run.captureManifestQueued || run.captureDirectory.empty())
+	{
+		return;
+	}
+	for (const ScheduledCaptureRecord& record : run.captures)
+	{
+		if (!CaptureTerminal(record))
+		{
+			return;
+		}
+	}
+	run.captureManifestQueued = true;
+	const std::filesystem::path manifestPath = std::filesystem::path(protocol::WideFromUtf8(run.captureDirectory)) / L"captures.json";
+	run.captureManifestPath = protocol::Utf8FromWide(manifestPath.wstring());
+	if (compositor == nullptr)
+	{
+		return;
+	}
+	CaptureJob job;
+	job.timelineId = run.timelineId;
+	job.manifestPath = manifestPath;
+	job.manifest = {{"timelineId", run.timelineId}, {"sessionGeneration", sessionGeneration}, {"status", run.status}};
+	job.manifest.update(CapturesJsonLocked(run));
+	compositor->QueueCaptureJob(std::move(job));
+}
+
+protocol::Json Session::CapturesJsonLocked(const RunReport& run) const
+{
+	Json captures = Json::array();
+	uint32_t written = 0, failed = 0, missed = 0, pending = 0, lateFollowing = 0;
+	for (const ScheduledCaptureRecord& record : run.captures)
+	{
+		Json item = {{"index", record.index}, {"label", record.label}, {"status", record.status}, {"requestedTimeSeconds", static_cast<double>(record.requestedNs) / 1e9}, {"requestedOffsetNs", record.requestedNs}};
+		if (!record.error.empty()) item["error"] = record.error;
+		if (record.frameId != 0)
+		{
+			item["frameId"] = record.frameId;
+			item["displayTime"] = record.displayTime;
+			item["timelineTimeNs"] = record.timelineNs;
+			item["timelineTimeSeconds"] = static_cast<double>(record.timelineNs) / 1e9;
+			item["delayMs"] = static_cast<double>(record.timelineNs - record.requestedNs) / 1e6;
+			item["frameLate"] = record.frameLate;
+			item["frameMissedPeriods"] = record.frameMissedPeriods;
+			item["composeMicros"] = record.composeMicros;
+		}
+		if (record.captureTimestamp != 0) item["captureTimestamp"] = record.captureTimestamp;
+		if (!record.path.empty())
+		{
+			item["path"] = record.path;
+			item["metadataPath"] = record.metadataPath;
+		}
+		if (record.status == "written")
+		{
+			item["binaryLength"] = record.binaryLength;
+			item["encodeMicros"] = record.encodeMicros;
+		}
+		if (record.followingFrameId != 0)
+		{
+			const FrameRecord* following = FindFrame(frames, record.followingFrameId);
+			if (following != nullptr)
+			{
+				item["followingFrame"] = {{"frameId", following->id}, {"late", following->late}, {"missedPeriods", following->missedPeriods}};
+				// late is set by any wake-up overshoot; a whole missed display period is what shows a capture delayed pacing.
+				if (following->missedPeriods != 0) ++lateFollowing;
+			}
+			else
+			{
+				item["followingFrame"] = {{"frameId", record.followingFrameId}, {"late", nullptr}, {"missedPeriods", nullptr}};
+			}
+		}
+		if (record.status == "written") ++written;
+		else if (record.status == "failed") ++failed;
+		else if (record.status == "missed") ++missed;
+		else ++pending;
+		captures.push_back(std::move(item));
+	}
+	Json result = {{"captures", std::move(captures)}};
+	if (!run.captures.empty())
+	{
+		result["captureDirectory"] = run.captureDirectory;
+		result["captureSummary"] = {{"total", run.captures.size()}, {"written", written}, {"failed", failed}, {"missed", missed}, {"inProgress", pending}, {"followingFramesWithMissedPeriods", lateFollowing}, {"settled", pending == 0}};
+		if (!run.captureManifestPath.empty()) result["captureManifest"] = run.captureManifestPath;
+	}
+	return result;
+}
+
+void Session::CompleteScheduledCapture(uint64_t timelineId, const std::vector<uint32_t>& indices, bool written, const std::string& error, uint64_t binaryLength, int64_t encodeMicros)
+{
+	std::lock_guard lock(mutex);
+	RunReport* run = FindReportLocked(timelineId);
+	if (run == nullptr)
+	{
+		return;
+	}
+	for (uint32_t index : indices)
+	{
+		if (index >= run->captures.size()) continue;
+		ScheduledCaptureRecord& record = run->captures[index];
+		record.status = written ? "written" : "failed";
+		record.error = written ? std::string{} : error;
+		record.binaryLength = written ? binaryLength : 0;
+		record.encodeMicros = encodeMicros;
+	}
+	MaybeQueueCaptureManifestLocked(*run);
 }
 
 XrResult Session::Capture(uint64_t afterFrameId, Json& metadata, std::vector<uint8_t>& png, uint32_t timeoutMs)

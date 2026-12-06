@@ -79,7 +79,7 @@ bool LeaseRequired(std::string_view operation)
 
 bool KnownOperation(std::string_view operation)
 {
-	return operation == "snapshot" || operation == "submit_timeline" || operation == "get_report" || operation == "cancel_timeline" || operation == "capture";
+	return operation == "snapshot" || operation == "submit_timeline" || operation == "get_report" || operation == "get_captures" || operation == "cancel_timeline" || operation == "capture";
 }
 
 } // namespace
@@ -332,9 +332,19 @@ XrResult Instance::HandleControl(uint64_t connectionId, const protocol::Json& re
 				response.message = SessionError("invalid_timeline", "timeline object missing");
 				return XR_ERROR_VALIDATION_FAILURE;
 			}
+			std::string captureDirectory;
+			if (request.contains("captureDirectory"))
+			{
+				if (!request.at("captureDirectory").is_string() || request.at("captureDirectory").get<std::string>().empty())
+				{
+					response.message = SessionError("invalid_arguments", "captureDirectory must be a non-empty absolute path string");
+					return XR_ERROR_VALIDATION_FAILURE;
+				}
+				captureDirectory = request.at("captureDirectory").get<std::string>();
+			}
 			uint64_t timelineId = 0;
 			std::string error;
-			const XrResult result = session->SubmitTimeline(request.at("timeline"), timelineId, error);
+			const XrResult result = session->SubmitTimeline(request.at("timeline"), captureDirectory, timelineId, error);
 			if (result != XR_SUCCESS)
 			{
 				response.message = SessionError("invalid_timeline", error);
@@ -356,6 +366,17 @@ XrResult Instance::HandleControl(uint64_t connectionId, const protocol::Json& re
 			const size_t cursor = static_cast<size_t>(cursorValue);
 			const size_t limit = static_cast<size_t>(std::min<uint64_t>(limitValue, 1000));
 			response.message = {{"ok", true}, {"result", session->ReportPage(timelineId, cursor, limit)}};
+			return XR_SUCCESS;
+		}
+		if (operation == "get_captures")
+		{
+			uint64_t timelineId = 0;
+			if (!ReadUnsigned(request, "timelineId", timelineId, true))
+			{
+				response.message = SessionError("invalid_arguments", "timelineId must be an unsigned integer");
+				return XR_ERROR_VALIDATION_FAILURE;
+			}
+			response.message = {{"ok", true}, {"result", session->CapturesPage(timelineId)}};
 			return XR_SUCCESS;
 		}
 		if (operation == "cancel_timeline")

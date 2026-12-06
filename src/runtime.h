@@ -154,6 +154,17 @@ struct TimelineSample
 	SimState state;
 };
 
+// A capture the timeline schedules for itself: taken on the first composited frame whose display time reaches offsetNs.
+struct CapturePoint
+{
+	uint32_t index = 0;
+	int64_t offsetNs = 0;
+	std::string label;
+};
+
+inline constexpr size_t kMaxCapturePoints = 64;
+inline constexpr size_t kMaxCaptureBuffers = 8;
+
 struct TimelineEpoch
 {
 	uint64_t id = 0;
@@ -161,6 +172,32 @@ struct TimelineEpoch
 	// Authored waypoints. Each sample's interpolation shapes the segment that ends at it.
 	std::vector<TimelineSample> samples;
 	std::vector<DiscreteChange> digitalChanges;
+	// Authored order; offsets need not be sorted.
+	std::vector<CapturePoint> captures;
+	std::filesystem::path captureDirectory;
+};
+
+// Lifecycle: pending -> capturing (GPU copy recorded) -> encoding (PNG queued) -> written | failed; pending -> missed when the run ends first.
+struct ScheduledCaptureRecord
+{
+	uint32_t index = 0;
+	std::string label;
+	int64_t requestedNs = 0;
+	std::string status = "pending";
+	std::string error;
+	uint64_t frameId = 0;
+	XrTime displayTime = 0;
+	int64_t timelineNs = 0;
+	bool frameLate = false;
+	uint32_t frameMissedPeriods = 0;
+	// First frame waited after the capture copy; its late flag shows whether the copy delayed frame pacing.
+	uint64_t followingFrameId = 0;
+	int64_t composeMicros = 0;
+	int64_t encodeMicros = 0;
+	XrTime captureTimestamp = 0;
+	uint64_t binaryLength = 0;
+	std::string path;
+	std::string metadataPath;
 };
 
 struct RetainedEpoch
@@ -255,6 +292,10 @@ struct RunReport
 	std::vector<FrameRecord> frames;
 	std::vector<ActionSyncRecord> actionSyncs;
 	std::vector<HapticRecord> haptics;
+	std::string captureDirectory;
+	std::vector<ScheduledCaptureRecord> captures;
+	bool captureManifestQueued = false;
+	std::string captureManifestPath;
 };
 
 struct Clock
@@ -444,12 +485,22 @@ struct Session
 	XrTime ValidateTime(XrTime time) const;
 	SimState StateAt(XrTime time, std::shared_ptr<const TimelineEpoch>* epoch = nullptr) const;
 	SimState StateAtLocked(XrTime time, std::shared_ptr<const TimelineEpoch>* epoch = nullptr) const;
-	XrResult SubmitTimeline(const protocol::Json& timeline, uint64_t& timelineId, std::string& error);
+	// captureRoot: absolute UTF-8 directory for scheduled captures, or empty for %TEMP%/AgentXR/captures.
+	XrResult SubmitTimeline(const protocol::Json& timeline, const std::string& captureRoot, uint64_t& timelineId, std::string& error);
 	bool ActivatePendingTimeline(XrTime startTime);
 	void PruneRetainedEpochs();
 	XrResult CancelTimeline(uint64_t timelineId, std::string& error);
 	protocol::Json Snapshot() const;
-	protocol::Json ReportPage(uint64_t timelineId, size_t cursor, size_t limit) const;
+	protocol::Json ReportPage(uint64_t timelineId, size_t cursor, size_t limit);
+	protocol::Json CapturesPage(uint64_t timelineId);
+	RunReport* FindReportLocked(uint64_t timelineId);
+	static RunReport NewReport(const TimelineEpoch& epoch, const char* status);
+	// Marks pending capture points of finished runs as missed once no frame of that run is outstanding.
+	void SettleScheduledCapturesLocked();
+	void MaybeQueueCaptureManifestLocked(RunReport& run);
+	protocol::Json CapturesJsonLocked(const RunReport& run) const;
+	// Called by the compositor's encode worker after it wrote (or failed to write) the PNGs of one capture frame.
+	void CompleteScheduledCapture(uint64_t timelineId, const std::vector<uint32_t>& indices, bool written, const std::string& error, uint64_t binaryLength, int64_t encodeMicros);
 	XrResult Capture(uint64_t afterFrameId, protocol::Json& metadata, std::vector<uint8_t>& png, uint32_t timeoutMs);
 	void NeutralizeInputs();
 	void InvalidateChildren();
@@ -552,7 +603,31 @@ struct CompositionResult
 	bool composed = false;
 	bool presentAttempted = false;
 	int32_t presentResult = 0;
+	// Set when Compose was asked for a scheduled capture and copied the composited output into this readback buffer.
+	Microsoft::WRL::ComPtr<ID3D12Resource> captureBuffer;
+	std::string captureError;
 };
+
+struct CaptureTarget
+{
+	uint32_t index = 0;
+	std::filesystem::path pngPath;
+	std::filesystem::path metadataPath;
+	protocol::Json metadata;
+};
+
+// One unit of work for the compositor's encode worker: encode a readback buffer to PNG files, or write a manifest.
+struct CaptureJob
+{
+	uint64_t timelineId = 0;
+	Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+	std::vector<CaptureTarget> targets;
+	std::filesystem::path manifestPath;
+	protocol::Json manifest;
+};
+
+// Same frame metadata the capture action returns, without binaryLength.
+protocol::Json CaptureFrameMetadata(const FrameRecord& frame, uint64_t sessionGeneration, XrTime captureTimestamp);
 
 class Compositor
 {
@@ -569,8 +644,13 @@ public:
 	XrResult WaitSwapchainImage(Swapchain& swapchain, XrDuration timeout);
 	XrResult ReleaseSwapchainImage(Swapchain& swapchain);
 	bool PrepareSwapchainDestroy(Swapchain& swapchain, bool forceReset);
-	XrResult Compose(const XrFrameEndInfo& endInfo, uint64_t frameId, CompositionResult& result);
+	XrResult Compose(const XrFrameEndInfo& endInfo, uint64_t frameId, CompositionResult& result, bool captureRequested = false);
 	XrResult Capture(uint64_t afterFrameId, protocol::Json& metadata, std::vector<uint8_t>& png, uint32_t timeoutMs);
+	// Preallocates readback buffers so the first scheduled captures do not allocate during a frame.
+	void ReserveCaptureBuffers(size_t count);
+	// False when no worker can take the job; the caller reports the capture as failed.
+	bool QueueCaptureJob(CaptureJob job);
+	void ReleaseCaptureBuffer(Microsoft::WRL::ComPtr<ID3D12Resource> buffer);
 	uint64_t LastCompletedFrame() const;
 	uint64_t LastPresentedFrame() const;
 	bool DeviceLost() const;
@@ -631,6 +711,19 @@ private:
 	std::atomic<bool> hostExited{true};
 	std::atomic<uint64_t> lastComposeTick{0};
 	mutable std::mutex mutex;
+	// Scheduled-capture readback pool and encode worker. Lock order: session mutex, then compositor mutex, then captureMutex.
+	// The worker never holds captureMutex while it takes the session mutex.
+	std::mutex captureMutex;
+	std::condition_variable captureCv;
+	std::deque<CaptureJob> captureQueue;
+	std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> freeCaptureBuffers;
+	size_t captureBuffersOutstanding = 0;
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT captureFootprint{};
+	UINT captureRows = 0;
+	UINT64 captureBufferSize = 0;
+	bool captureStopping = false;
+	bool captureWorkerRunning = false;
+	std::thread captureThread;
 
 	bool CreateWindowResources();
 	void DestroyPresentationLocked(bool windowAlreadyClosed = false);
@@ -643,6 +736,11 @@ private:
 	bool WaitFence(uint64_t value, uint32_t timeoutMs);
 	bool SubmitAndSignal(uint64_t frameId);
 	bool EncodePng(std::vector<uint8_t>& png);
+	bool CreateCaptureBufferLocked(Microsoft::WRL::ComPtr<ID3D12Resource>& buffer);
+	bool AcquireCaptureBufferLocked(Microsoft::WRL::ComPtr<ID3D12Resource>& buffer, std::string& error);
+	void CaptureWorkerLoop();
+	void RunCaptureJob(CaptureJob& job);
+	void StopCaptureWorker();
 };
 
 class ControlServer

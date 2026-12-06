@@ -1448,6 +1448,7 @@ extern "C" AGENTXR_API XRAPI_ATTR XrResult XRAPI_CALL xrEndSession(XrSession ses
 			{
 				state.report.status = "ready";
 			}
+			state.SettleScheduledCapturesLocked();
 			compositor = state.compositor;
 		}
 		if (compositor != nullptr)
@@ -1537,6 +1538,7 @@ extern "C" AGENTXR_API XRAPI_ATTR XrResult XRAPI_CALL agentxrRequestExitActiveSe
 			state->report.status = "ready";
 		}
 		resetSwapchains();
+		state->SettleScheduledCapturesLocked();
 		agentxr::Compositor* compositor = state->compositor;
 		sessionLock.unlock();
 		if (compositor != nullptr)
@@ -1872,11 +1874,34 @@ extern "C" AGENTXR_API XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession sessi
 		}
 		state.RefreshFrameAliases();
 		const XrTime displayTime = endInfo->displayTime;
+		const uint64_t frameTimelineId = frameRecord->timelineId;
 		frameRecord->layerCount = endInfo->layerCount;
 		state.submittedFrameId = frameId;
+		// Scheduled captures: claim every pending point this frame's timeline time has reached. xrEndFrame calls are serialized by frameEndMutex.
+		std::vector<uint32_t> captureIndices;
+		if (frameRecord->timelineId != 0 && frameRecord->timelineStart > 0)
+		{
+			agentxr::RunReport* captureRun = state.FindReportLocked(frameRecord->timelineId);
+			if (captureRun != nullptr && !captureRun->captures.empty() && !captureRun->captureManifestQueued)
+			{
+				const int64_t offset = displayTime - frameRecord->timelineStart;
+				for (agentxr::ScheduledCaptureRecord& record : captureRun->captures)
+				{
+					if (record.status == "pending" && record.requestedNs <= offset)
+					{
+						record.status = "capturing";
+						captureIndices.push_back(record.index);
+					}
+				}
+			}
+		}
 		lock.unlock();
 		agentxr::CompositionResult compositionResult;
-		const XrResult composeResult = state.compositor == nullptr ? XR_ERROR_GRAPHICS_DEVICE_INVALID : state.compositor->Compose(*endInfo, frameId, compositionResult);
+		LARGE_INTEGER composeStarted{};
+		QueryPerformanceCounter(&composeStarted);
+		const XrResult composeResult = state.compositor == nullptr ? XR_ERROR_GRAPHICS_DEVICE_INVALID : state.compositor->Compose(*endInfo, frameId, compositionResult, !captureIndices.empty());
+		LARGE_INTEGER composeFinished{};
+		QueryPerformanceCounter(&composeFinished);
 		lock.lock();
 		if (compositionResult.composed)
 		{
@@ -1892,6 +1917,22 @@ extern "C" AGENTXR_API XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession sessi
 		});
 		if (frameRecord == state.frames.end())
 		{
+			if (compositionResult.captureBuffer != nullptr && state.compositor != nullptr)
+			{
+				state.compositor->ReleaseCaptureBuffer(std::move(compositionResult.captureBuffer));
+			}
+			if (agentxr::RunReport* lostRun = state.FindReportLocked(frameTimelineId))
+			{
+				for (uint32_t index : captureIndices)
+				{
+					if (index < lostRun->captures.size())
+					{
+						lostRun->captures[index].status = "failed";
+						lostRun->captures[index].error = "frame record lost before capture";
+					}
+				}
+				state.MaybeQueueCaptureManifestLocked(*lostRun);
+			}
 			state.captureCv.notify_all();
 			return XR_ERROR_RUNTIME_FAILURE;
 		}
@@ -1948,6 +1989,103 @@ extern "C" AGENTXR_API XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession sessi
 				*completedFrame = *frameRecord;
 			}
 		};
+		// Resolves the points claimed before Compose: queue the PNG encode, put them back to pending (frame not composited), or fail them.
+		auto resolveCaptures = [&]()
+		{
+			if (captureIndices.empty())
+			{
+				return;
+			}
+			if (frameReport == nullptr)
+			{
+				if (compositionResult.captureBuffer != nullptr && state.compositor != nullptr)
+				{
+					state.compositor->ReleaseCaptureBuffer(std::move(compositionResult.captureBuffer));
+				}
+				return;
+			}
+			const bool composited = composeResult == XR_SUCCESS && compositionResult.composed;
+			if (composeResult == XR_SUCCESS && !compositionResult.composed)
+			{
+				for (uint32_t index : captureIndices)
+				{
+					if (index < frameReport->captures.size()) frameReport->captures[index].status = "pending";
+				}
+				return;
+			}
+			const int64_t qpcFrequency = state.instance->clock.qpcFrequency;
+			const int64_t composeMicros = qpcFrequency > 0 ? (composeFinished.QuadPart - composeStarted.QuadPart) * 1000000 / qpcFrequency : 0;
+			const XrTime captureTimestamp = state.instance->clock.Now();
+			agentxr::CaptureJob job;
+			job.timelineId = frameRecord->timelineId;
+			const std::filesystem::path directory(agentxr::protocol::WideFromUtf8(frameReport->captureDirectory));
+			const agentxr::protocol::Json frameMetadata = agentxr::CaptureFrameMetadata(*frameRecord, state.sessionGeneration, captureTimestamp);
+			for (uint32_t index : captureIndices)
+			{
+				if (index >= frameReport->captures.size()) continue;
+				agentxr::ScheduledCaptureRecord& record = frameReport->captures[index];
+				record.frameId = frameId;
+				record.displayTime = displayTime;
+				record.timelineNs = displayTime - frameRecord->timelineStart;
+				record.frameLate = frameRecord->late;
+				record.frameMissedPeriods = frameRecord->missedPeriods;
+				record.followingFrameId = state.frameId + 1;
+				record.composeMicros = composeMicros;
+				record.captureTimestamp = captureTimestamp;
+				if (!composited)
+				{
+					record.status = "failed";
+					record.error = "compositor failed";
+					continue;
+				}
+				if (compositionResult.captureBuffer == nullptr)
+				{
+					record.status = "failed";
+					record.error = compositionResult.captureError.empty() ? "capture copy unavailable" : compositionResult.captureError;
+					continue;
+				}
+				wchar_t prefix[16]{};
+				swprintf_s(prefix, L"%02u-", record.index);
+				const std::wstring stem = prefix + agentxr::protocol::WideFromUtf8(record.label);
+				agentxr::CaptureTarget target;
+				target.index = record.index;
+				target.pngPath = directory / (stem + L".png");
+				target.metadataPath = directory / (stem + L".json");
+				record.path = agentxr::protocol::Utf8FromWide(target.pngPath.wstring());
+				record.metadataPath = agentxr::protocol::Utf8FromWide(target.metadataPath.wstring());
+				target.metadata = frameMetadata;
+				target.metadata["label"] = record.label;
+				target.metadata["captureIndex"] = record.index;
+				target.metadata["requestedTimeSeconds"] = static_cast<double>(record.requestedNs) / 1e9;
+				target.metadata["requestedOffsetNs"] = record.requestedNs;
+				target.metadata["timelineTimeNs"] = record.timelineNs;
+				target.metadata["timelineTimeSeconds"] = static_cast<double>(record.timelineNs) / 1e9;
+				target.metadata["path"] = record.path;
+				record.status = "encoding";
+				job.targets.push_back(std::move(target));
+			}
+			if (job.targets.empty())
+			{
+				if (compositionResult.captureBuffer != nullptr && state.compositor != nullptr)
+				{
+					state.compositor->ReleaseCaptureBuffer(std::move(compositionResult.captureBuffer));
+				}
+				state.MaybeQueueCaptureManifestLocked(*frameReport);
+				return;
+			}
+			job.buffer = std::move(compositionResult.captureBuffer);
+			std::vector<uint32_t> queued;
+			for (const agentxr::CaptureTarget& target : job.targets) queued.push_back(target.index);
+			if (state.compositor == nullptr || !state.compositor->QueueCaptureJob(std::move(job)))
+			{
+				for (uint32_t index : queued)
+				{
+					frameReport->captures[index].status = "failed";
+					frameReport->captures[index].error = "capture encode worker unavailable";
+				}
+				state.MaybeQueueCaptureManifestLocked(*frameReport);
+			}
+		};
 		if (composeResult != XR_SUCCESS)
 		{
 			if (frameReport != nullptr)
@@ -1956,8 +2094,10 @@ extern "C" AGENTXR_API XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession sessi
 				frameReport->status = "failed";
 			}
 			frameRecord->discarded = true;
+			resolveCaptures();
 			syncCompletedFrame();
 			state.PruneRetainedEpochs();
+			state.SettleScheduledCapturesLocked();
 			state.captureCv.notify_all();
 			return composeResult;
 		}
@@ -1979,8 +2119,10 @@ extern "C" AGENTXR_API XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession sessi
 				frameReport->maxFrameGap = std::max(frameReport->maxFrameGap, displayTime - previous->displayTime);
 			}
 		}
+		resolveCaptures();
 		syncCompletedFrame();
 		state.PruneRetainedEpochs();
+		state.SettleScheduledCapturesLocked();
 		state.captureCv.notify_all();
 		return XR_SUCCESS;
 	});
