@@ -79,7 +79,7 @@ bool LeaseRequired(std::string_view operation)
 
 bool KnownOperation(std::string_view operation)
 {
-	return operation == "snapshot" || operation == "submit_timeline" || operation == "get_report" || operation == "get_captures" || operation == "cancel_timeline" || operation == "capture";
+	return operation == "snapshot" || operation == "submit_timeline" || operation == "get_report" || operation == "get_captures" || operation == "cancel_timeline" || operation == "capture" || operation == "timeline_status";
 }
 
 } // namespace
@@ -365,7 +365,19 @@ XrResult Instance::HandleControl(uint64_t connectionId, const protocol::Json& re
 			}
 			const size_t cursor = static_cast<size_t>(cursorValue);
 			const size_t limit = static_cast<size_t>(std::min<uint64_t>(limitValue, 1000));
-			response.message = {{"ok", true}, {"result", session->ReportPage(timelineId, cursor, limit)}};
+			const bool summary = request.contains("summary") && request.at("summary").is_boolean() && request.at("summary").get<bool>();
+			response.message = {{"ok", true}, {"result", session->ReportPage(timelineId, cursor, limit, summary)}};
+			return XR_SUCCESS;
+		}
+		if (operation == "timeline_status")
+		{
+			uint64_t timelineId = 0;
+			if (!ReadUnsigned(request, "timelineId", timelineId, true))
+			{
+				response.message = SessionError("invalid_arguments", "timelineId must be an unsigned integer");
+				return XR_ERROR_VALIDATION_FAILURE;
+			}
+			response.message = {{"ok", true}, {"result", session->TimelineStatus(timelineId)}};
 			return XR_SUCCESS;
 		}
 		if (operation == "get_captures")

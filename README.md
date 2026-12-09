@@ -130,14 +130,21 @@ Server exposes one `xr` tool with actions:
 |---|---|---|
 | `list_processes` | none | Discover AgentXR runtime endpoints. |
 | `launch_editor` | `shortcutPath` | Launch shortcut target with AgentXR. Optional `expectedProjectPath`, `runtimeManifestPath`. |
-| `snapshot` | `processId`, `instanceId`, `sessionGeneration` | Read coherent runtime/session/frame/action state. |
-| `submit_timeline` | `processId`, `instanceId`, `sessionGeneration`, `timeline` | Validate and start complete timeline. Optional absolute `captureDirectory` for scheduled captures. |
-| `get_report` | `processId`, `instanceId`, `sessionGeneration`, `timelineId` | Read bounded report pages. Optional `cursor`, `limit`. |
+| `wait_session` | `processId`, `instanceId` | Block until the endpoint has a running, FOCUSED session whose frames advance. Returns `sessionGeneration`, `framesPerSecond` and the snapshot, or `timedOut: true`. Optional `timeoutSeconds` (default 45, max 50); call again while `timedOut`. |
+| `snapshot` | `processId`, `instanceId`, `sessionGeneration` | Read coherent runtime/session/frame/action state, the runtime clock `timeSeconds`, and `pipeline` diagnostics (retained epochs, outstanding and abandoned frames). |
+| `submit_timeline` | `processId`, `instanceId`, `sessionGeneration`, `timeline` or `timelinePath` | Validate and start complete timeline. `timelinePath` is an absolute JSON file the MCP server reads. Optional absolute `captureDirectory` for scheduled captures. |
+| `wait_timeline` | `processId`, `instanceId`, `sessionGeneration`, `timelineId` | Block until the run is terminal and its scheduled captures settle, polling `timeline_status` every 250 ms (no frame or action-sync serialization). Returns `timedOut`, `waitedSeconds`, `status` and, when finished, the report summary with captures. Optional `timeoutSeconds` (default 45, max 50). |
+| `timeline_status` | `processId`, `instanceId`, `sessionGeneration`, `timelineId` | Cheap status: `status`, `error`, `capturesSettled`, `missedFrameCount`, `unobservedDigitalTransitions`, `abandonedFrames`, `retainedEpochs`, `timeSeconds`. |
+| `get_report` | `processId`, `instanceId`, `sessionGeneration`, `timelineId` | Read bounded report pages. Optional `cursor`, `limit`; `summary: true` returns counters, haptics and captures without frame or action-sync pages. |
 | `get_captures` | `processId`, `instanceId`, `sessionGeneration`, `timelineId` | Read the timeline's scheduled-capture records without frame pages. |
 | `cancel_timeline` | `processId`, `instanceId`, `sessionGeneration`, `timelineId` | Cancel named active timeline. |
 | `capture` | `processId`, `instanceId`, `sessionGeneration` | Capture fresh composited stereo PNG. Optional `afterFrameId`. |
 
 `list_processes` returns `sessionGeneration`, `sessionRunning`, and `sessionState` for each runtime. With no running session, `sessionGeneration` is `0` and `sessionRunning` is `false`; `sessionState` remains present. Session-bound actions require a nonzero active generation. Every successful `xrBeginSession` allocates a new generation, including restarts on the same session handle. Bind calls to the exact `processId`, `instanceId`, and active generation. Refresh discovery and snapshot after a restart; stale generations are rejected.
+
+A frame the application waited or began but never ended, and that is more than 8 frame IDs behind the newest ended frame, is abandoned (Unreal can call `xrWaitFrame` twice before one `xrBeginFrame`). Abandoned frames no longer pin retained timeline epochs or capture settling, and the next `xrWaitFrame` drops abandoned waited frames from its queue, so a session accepts any number of consecutive timelines; `snapshot.pipeline.abandonedFrames` and `reclaimedFrames` count them. At most four epochs are retained at once as a memory bound.
+
+The MCP server handles one request at a time, so `wait_session` and `wait_timeline` block other `xr` calls for their duration.
 
 Submitted timelines continue after an MCP disconnect, which releases the mutation lease but does not cancel the run. Only `get_report` and `get_captures` retry a transport disconnect, once, with the unchanged request and only after confirming the same bound PID, process creation time, instance ID, and active session generation. Mutating actions and structured runtime errors are not retried. Session/runtime teardown still neutralizes inputs.
 

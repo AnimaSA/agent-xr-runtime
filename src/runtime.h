@@ -60,6 +60,9 @@ inline constexpr uint64_t kActionMagic = 0x415852414354494FULL;
 inline constexpr uint64_t kSwapchainMagic = 0x4158525357415043ULL;
 inline constexpr uint64_t kHandTrackerMagic = 0x41585248414E4454ULL;
 inline constexpr size_t kMaxOutstandingFrames = 1024;
+// A frame still waited or begun this many frame ids behind the newest ended frame was abandoned by the application
+// (for example two xrWaitFrame calls before one xrBeginFrame). It no longer pins retained timeline epochs or capture settling.
+inline constexpr uint64_t kAbandonedFrameDepth = 8;
 
 struct Vec3
 {
@@ -449,6 +452,8 @@ struct Session
 	uint64_t submittedFrameId = 0;
 	uint64_t composedFrameId = 0;
 	uint64_t presentedFrameId = 0;
+	uint64_t newestEndedFrameId = 0;
+	uint64_t reclaimedFrames = 0;
 	uint64_t nextTimelineId = 1;
 	uint64_t sessionGeneration = 0;
 	XrTime lastSyncTime = 0;
@@ -489,9 +494,15 @@ struct Session
 	XrResult SubmitTimeline(const protocol::Json& timeline, const std::string& captureRoot, uint64_t& timelineId, std::string& error);
 	bool ActivatePendingTimeline(XrTime startTime);
 	void PruneRetainedEpochs();
+	bool IsAbandonedFrameLocked(uint64_t id) const;
+	// Called from xrWaitFrame only: drops abandoned ids still queued as waited (never begun ones, which an
+	// in-flight xrEndFrame may still displace) and marks their records discarded.
+	void ReclaimAbandonedWaitedFramesLocked();
+	uint32_t AbandonedFrameCountLocked() const;
+	protocol::Json TimelineStatus(uint64_t timelineId);
 	XrResult CancelTimeline(uint64_t timelineId, std::string& error);
 	protocol::Json Snapshot() const;
-	protocol::Json ReportPage(uint64_t timelineId, size_t cursor, size_t limit);
+	protocol::Json ReportPage(uint64_t timelineId, size_t cursor, size_t limit, bool summary = false);
 	protocol::Json CapturesPage(uint64_t timelineId);
 	RunReport* FindReportLocked(uint64_t timelineId);
 	static RunReport NewReport(const TimelineEpoch& epoch, const char* status);

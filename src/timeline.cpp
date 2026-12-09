@@ -805,13 +805,22 @@ Json HapticJson(const HapticRecord& record)
 	return {{"time", record.time}, {"hand", record.left ? "left" : "right"}, {"amplitude", record.amplitude}, {"frequency", record.frequency}, {"duration", record.duration}, {"stopped", record.stopped}};
 }
 
-Json ReportJson(const RunReport& report, size_t cursor, size_t limit)
+Json ReportJson(const RunReport& report, size_t cursor, size_t limit, bool summary = false)
 {
 	Json result = {{"timelineId", report.timelineId}, {"status", report.status}, {"error", report.error}, {"authoredStart", report.authoredStart}, {"authoredEnd", report.authoredEnd}, {"actualFirstFrame", report.actualFirstFrame}, {"actualLastFrame", report.actualLastFrame}, {"framePeriod", report.framePeriod}, {"maxFrameGap", report.maxFrameGap}, {"plannedSamples", report.plannedSamples}, {"appliedSamples", report.appliedSamples}, {"observedSamples", report.observedSamples}, {"unobservedDigitalTransitions", report.unobservedDigitalTransitions}, {"lateSampleCount", report.lateSampleCount}, {"missedFrameCount", report.missedFrameCount}, {"validityTransitions", report.validityTransitions}, {"trackingTransitions", report.trackingTransitions}, {"focusTransitions", report.focusTransitions}, {"overflow", report.overflow}, {"undersampled", report.undersampled}, {"submittedFrameId", report.submittedFrameId}, {"composedFrameId", report.composedFrameId}, {"presentedFrameId", report.presentedFrameId}};
 	const size_t end = std::min(cursor + limit, report.frames.size());
 	result["cursor"] = cursor;
 	result["nextCursor"] = end < report.frames.size() ? Json(end) : Json(nullptr);
 	result["totalFrames"] = report.frames.size();
+	result["totalActionSyncs"] = report.actionSyncs.size();
+	if (summary)
+	{
+		// Summary: counters, haptics and captures only; frames and action syncs stay paged behind summary=false.
+		result["nextCursor"] = nullptr;
+		result["haptics"] = Json::array();
+		for (const HapticRecord& haptic : report.haptics) result["haptics"].push_back(HapticJson(haptic));
+		return result;
+	}
 	result["frames"] = Json::array();
 	for (size_t index = cursor; index < end; ++index) result["frames"].push_back(FrameJson(report.frames[index]));
 	result["actionSyncs"] = Json::array();
@@ -905,25 +914,27 @@ SimState Session::StateAtLocked(XrTime time, std::shared_ptr<const TimelineEpoch
 
 void Session::PruneRetainedEpochs()
 {
+	// Abandoned frames (IsAbandonedFrameLocked) never pin an epoch: the application will not end them, so waiting on them
+	// kept every later epoch alive and refused the next submit with "four unreleased timeline epochs retained".
 	auto hasOutstandingFrame = [this](uint64_t barrierFrameId)
 	{
 		for (uint64_t frameId : waitedFrameIds)
 		{
-			if (frameId <= barrierFrameId)
+			if (frameId <= barrierFrameId && !IsAbandonedFrameLocked(frameId))
 			{
 				return true;
 			}
 		}
 		for (uint64_t frameId : begunFrameIds)
 		{
-			if (frameId <= barrierFrameId)
+			if (frameId <= barrierFrameId && !IsAbandonedFrameLocked(frameId))
 			{
 				return true;
 			}
 		}
 		for (const FrameRecord& frame : frames)
 		{
-			if (frame.id <= barrierFrameId && frame.begun && !frame.ended && !frame.discarded)
+			if (frame.id <= barrierFrameId && frame.begun && !frame.ended && !frame.discarded && !IsAbandonedFrameLocked(frame.id))
 			{
 				return true;
 			}
@@ -941,6 +952,54 @@ void Session::PruneRetainedEpochs()
 			++it;
 		}
 	}
+}
+
+bool Session::IsAbandonedFrameLocked(uint64_t id) const
+{
+	return newestEndedFrameId > kAbandonedFrameDepth && id + kAbandonedFrameDepth < newestEndedFrameId;
+}
+
+void Session::ReclaimAbandonedWaitedFramesLocked()
+{
+	bool changed = false;
+	for (auto it = waitedFrameIds.begin(); it != waitedFrameIds.end();)
+	{
+		if (!IsAbandonedFrameLocked(*it))
+		{
+			++it;
+			continue;
+		}
+		const uint64_t id = *it;
+		for (FrameRecord& frame : frames)
+		{
+			if (frame.id == id)
+			{
+				frame.discarded = true;
+				break;
+			}
+		}
+		it = waitedFrameIds.erase(it);
+		++reclaimedFrames;
+		changed = true;
+	}
+	if (changed)
+	{
+		RefreshFrameAliases();
+	}
+}
+
+uint32_t Session::AbandonedFrameCountLocked() const
+{
+	uint32_t count = 0;
+	for (uint64_t id : waitedFrameIds)
+	{
+		count += IsAbandonedFrameLocked(id) ? 1u : 0u;
+	}
+	for (uint64_t id : begunFrameIds)
+	{
+		count += IsAbandonedFrameLocked(id) ? 1u : 0u;
+	}
+	return count;
 }
 
 bool Session::ActivatePendingTimeline(XrTime startTime)
@@ -1129,6 +1188,31 @@ protocol::Json Session::Snapshot() const
 	Json result = {{"sessionState", static_cast<int>(state)}, {"running", running}, {"focused", IsFocused()}, {"sessionGeneration", sessionGeneration}, {"frameId", frameId}, {"frameWaited", frameWaited}, {"frameBegun", frameBegun}, {"graphics", {{"d3d12", device != nullptr}, {"adapterLuidLow", adapterLuid.LowPart}, {"adapterLuidHigh", adapterLuid.HighPart}, {"deviceLost", compositor != nullptr && compositor->DeviceLost()}}}, {"tracking", StateJson(lastPublishedState)}, {"frame", {{"submitted", submittedFrameId}, {"composed", composedFrameId}, {"presented", presentedFrameId}}}, {"timeline", {{"id", report.timelineId}, {"status", report.status}, {"start", report.authoredStart}, {"end", report.authoredEnd}, {"plannedSamples", report.plannedSamples}, {"appliedSamples", report.appliedSamples}, {"observedSamples", report.observedSamples}, {"unobservedDigitalTransitions", report.unobservedDigitalTransitions}}}};
 	result["timeline"]["pendingId"] = pendingTimelineId;
 	result["timeline"]["pending"] = pendingEpoch != nullptr;
+	result["timeSeconds"] = static_cast<double>(instance->clock.Now()) / 1e9;
+	// Frame-pipeline diagnostics: what keeps retained timeline epochs alive.
+	Json retained = Json::array();
+	for (const RetainedEpoch& epoch : retainedEpochs)
+	{
+		retained.push_back({{"timelineId", epoch.epoch != nullptr ? epoch.epoch->id : 0}, {"barrierFrameId", epoch.barrierFrameId}});
+	}
+	uint64_t oldestUnended = 0;
+	for (const FrameRecord& frame : frames)
+	{
+		if (frame.begun && !frame.ended && !frame.discarded)
+		{
+			oldestUnended = frame.id;
+			break;
+		}
+	}
+	result["pipeline"] = {
+		{"retainedEpochs", retained},
+		{"waitedFrameIds", Json(std::vector<uint64_t>(waitedFrameIds.begin(), waitedFrameIds.end()))},
+		{"begunFrameIds", Json(std::vector<uint64_t>(begunFrameIds.begin(), begunFrameIds.end()))},
+		{"oldestUnendedBegunFrame", oldestUnended},
+		{"newestEndedFrame", newestEndedFrameId},
+		{"abandonedFrames", AbandonedFrameCountLocked()},
+		{"reclaimedFrames", reclaimedFrames},
+		{"frameRecords", frames.size()}};
 	if (compositor != nullptr)
 	{
 		result["compositor"]["lastCompletedFrame"] = compositor->LastCompletedFrame();
@@ -1178,7 +1262,7 @@ RunReport Session::NewReport(const TimelineEpoch& epoch, const char* status)
 	return run;
 }
 
-protocol::Json Session::ReportPage(uint64_t timelineId, size_t cursor, size_t limit)
+protocol::Json Session::ReportPage(uint64_t timelineId, size_t cursor, size_t limit, bool summary)
 {
 	std::lock_guard lock(mutex);
 	if (limit == 0 || limit > 1000) limit = 1000;
@@ -1186,17 +1270,66 @@ protocol::Json Session::ReportPage(uint64_t timelineId, size_t cursor, size_t li
 	if (pendingEpoch != nullptr && pendingTimelineId == timelineId)
 	{
 		const RunReport pendingReport = NewReport(*pendingEpoch, "armed");
-		Json result = ReportJson(pendingReport, cursor, limit);
+		Json result = ReportJson(pendingReport, cursor, limit, summary);
 		result.update(CapturesJsonLocked(pendingReport));
 		return result;
 	}
 	if (const RunReport* found = FindReportLocked(timelineId))
 	{
-		Json result = ReportJson(*found, cursor, limit);
+		Json result = ReportJson(*found, cursor, limit, summary);
 		result.update(CapturesJsonLocked(*found));
 		return result;
 	}
 	return {{"status", "report_expired"}, {"timelineId", timelineId}};
+}
+
+namespace
+{
+bool CaptureTerminal(const ScheduledCaptureRecord& record)
+{
+	return record.status == "written" || record.status == "failed" || record.status == "missed";
+}
+
+const FrameRecord* FindFrame(const std::vector<FrameRecord>& frames, uint64_t frameId)
+{
+	const auto found = std::lower_bound(frames.begin(), frames.end(), frameId, [](const FrameRecord& frame, uint64_t id) { return frame.id < id; });
+	return found != frames.end() && found->id == frameId ? &*found : nullptr;
+}
+} // namespace
+
+protocol::Json Session::TimelineStatus(uint64_t timelineId)
+{
+	// Cheap: no frame or action-sync serialization, so polling it does not stall the frame loop.
+	std::lock_guard lock(mutex);
+	SettleScheduledCapturesLocked();
+	Json result = {{"timelineId", timelineId}, {"timeSeconds", static_cast<double>(instance->clock.Now()) / 1e9}, {"abandonedFrames", AbandonedFrameCountLocked()}, {"retainedEpochs", retainedEpochs.size()}};
+	if (pendingEpoch != nullptr && pendingTimelineId == timelineId)
+	{
+		result["status"] = "armed";
+		result["pending"] = true;
+		result["capturesSettled"] = false;
+		return result;
+	}
+	const RunReport* found = FindReportLocked(timelineId);
+	if (found == nullptr)
+	{
+		result["status"] = "report_expired";
+		return result;
+	}
+	result["status"] = found->status;
+	result["error"] = found->error;
+	result["pending"] = false;
+	result["missedFrameCount"] = found->missedFrameCount;
+	result["unobservedDigitalTransitions"] = found->unobservedDigitalTransitions;
+	const bool terminal = found->status != "armed" && found->status != "running";
+	bool settled = terminal;
+	for (const ScheduledCaptureRecord& record : found->captures)
+	{
+		settled = settled && CaptureTerminal(record);
+	}
+	result["captureCount"] = found->captures.size();
+	result["capturesSettled"] = settled;
+	return result;
 }
 
 protocol::Json Session::CapturesPage(uint64_t timelineId)
@@ -1219,19 +1352,6 @@ protocol::Json Session::CapturesPage(uint64_t timelineId)
 	return {{"status", "report_expired"}, {"timelineId", timelineId}};
 }
 
-namespace
-{
-bool CaptureTerminal(const ScheduledCaptureRecord& record)
-{
-	return record.status == "written" || record.status == "failed" || record.status == "missed";
-}
-
-const FrameRecord* FindFrame(const std::vector<FrameRecord>& frames, uint64_t frameId)
-{
-	const auto found = std::lower_bound(frames.begin(), frames.end(), frameId, [](const FrameRecord& frame, uint64_t id) { return frame.id < id; });
-	return found != frames.end() && found->id == frameId ? &*found : nullptr;
-}
-} // namespace
 
 void Session::SettleScheduledCapturesLocked()
 {
@@ -1251,7 +1371,7 @@ void Session::SettleScheduledCapturesLocked()
 			for (uint64_t id : ids)
 			{
 				const FrameRecord* frame = FindFrame(frames, id);
-				if (frame != nullptr && frame->timelineId == run.timelineId)
+				if (frame != nullptr && frame->timelineId == run.timelineId && !IsAbandonedFrameLocked(id))
 				{
 					return true;
 				}

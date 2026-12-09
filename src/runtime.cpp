@@ -1584,6 +1584,7 @@ extern "C" AGENTXR_API XRAPI_ATTR XrResult XRAPI_CALL xrWaitFrame(XrSession sess
 		{
 			return XR_ERROR_RUNTIME_FAILURE;
 		}
+		state.ReclaimAbandonedWaitedFramesLocked();
 		if (state.waitedFrameIds.size() >= agentxr::kMaxOutstandingFrames)
 		{
 			return XR_ERROR_LIMIT_REACHED;
@@ -2102,6 +2103,7 @@ extern "C" AGENTXR_API XRAPI_ATTR XrResult XRAPI_CALL xrEndFrame(XrSession sessi
 			return composeResult;
 		}
 		frameRecord->ended = true;
+		state.newestEndedFrameId = std::max(state.newestEndedFrameId, frameId);
 		frameRecord->layerCount = endInfo->layerCount;
 		if (frameReport != nullptr)
 		{

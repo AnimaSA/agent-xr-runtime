@@ -5,6 +5,8 @@
 #include <wrl.h>
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cwchar>
 #include <cwctype>
 #include <filesystem>
@@ -453,6 +455,163 @@ Json ListProcesses()
 	return {{"content", Json::array({{{"type", "text"}, {"text", processes.dump()}}})}};
 }
 
+// One control round trip on the bound connection; returns the response message or an error object.
+Json ControlRequest(RuntimeConnection& connection, const Json& request)
+{
+	PipeFrame response;
+	if (!connection.Send(request, response))
+	{
+		connection.Close();
+		return agentxr::protocol::Error("runtime_closed", "runtime endpoint closed connection");
+	}
+	return response.message;
+}
+
+double ClampWaitSeconds(const Json& arguments)
+{
+	// MCP clients time out long tool calls; keep each wait under a minute and let the caller call again on timedOut.
+	double seconds = 45.0;
+	if (arguments.contains("timeoutSeconds") && arguments.at("timeoutSeconds").is_number()) seconds = arguments.at("timeoutSeconds").get<double>();
+	return std::clamp(seconds, 1.0, 50.0);
+}
+
+// wait_timeline: block until the timeline is terminal and its scheduled captures are settled, polling the cheap
+// timeline_status op every 250 ms. Returns the final status, the report summary (no frame pages) and the captures.
+Json WaitTimeline(const Json& arguments, RuntimeConnection& connection)
+{
+	if (!arguments.contains("timelineId") || !arguments.at("timelineId").is_number_unsigned()) return ToolFailure(agentxr::protocol::Error("invalid_arguments", "timelineId required"));
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int64_t>(ClampWaitSeconds(arguments) * 1000.0));
+	Json request = {{"op", "timeline_status"}, {"processId", arguments.at("processId")}, {"instanceId", arguments.at("instanceId")}, {"sessionGeneration", arguments.value("sessionGeneration", Json(0))}, {"timelineId", arguments.at("timelineId")}};
+	if (arguments.contains("processCreationTime")) request["processCreationTime"] = arguments.at("processCreationTime");
+	const auto started = std::chrono::steady_clock::now();
+	Json status;
+	for (;;)
+	{
+		Json message = ControlRequest(connection, request);
+		if (!message.value("ok", false)) return ToolFailure(message);
+		status = message.value("result", Json::object());
+		const std::string state = status.value("status", std::string{});
+		const bool terminal = state != "armed" && state != "running";
+		if ((terminal && status.value("capturesSettled", true)) || state == "report_expired") break;
+		if (std::chrono::steady_clock::now() >= deadline)
+		{
+			return TextResult({{"timedOut", true}, {"status", status}, {"waitedSeconds", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()}});
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+	}
+	// The run turns terminal in xrWaitFrame; its final action sync lands about a frame later. Let it settle.
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	Json result = {{"timedOut", false}, {"status", status}, {"waitedSeconds", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()}};
+	if (status.value("status", std::string{}) != "report_expired")
+	{
+		Json reportRequest = request;
+		reportRequest["op"] = "get_report";
+		reportRequest["summary"] = true;
+		Json report = ControlRequest(connection, reportRequest);
+		if (report.value("ok", false)) result["report"] = report.value("result", Json::object());
+	}
+	return TextResult(result);
+}
+
+// wait_session: block until the endpoint has a running, FOCUSED session whose frames advance. Returns the bound
+// generation and the latest snapshot; replaces polling list_processes and snapshot by hand after start_vr_preview.
+Json WaitSession(const Json& arguments, RuntimeConnection& connection, uint32_t processId, const std::string& instanceId)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int64_t>(ClampWaitSeconds(arguments) * 1000.0));
+	const auto started = std::chrono::steady_clock::now();
+	uint64_t generation = 0;
+	int sessionState = 0;
+	uint64_t firstFrame = 0;
+	double firstTime = 0.0;
+	Json snapshot;
+	for (;;)
+	{
+		Endpoint endpoint;
+		if (OpenEndpoint(connection.pipeName, endpoint) && endpoint.processId == processId && endpoint.instanceId == instanceId)
+		{
+			generation = endpoint.handshake.value("sessionGeneration", uint64_t{0});
+			sessionState = endpoint.handshake.value("sessionState", 0);
+		}
+		if (generation != 0 && sessionState == 5)
+		{
+			Json request = {{"op", "snapshot"}, {"processId", processId}, {"instanceId", instanceId}, {"sessionGeneration", generation}};
+			if (arguments.contains("processCreationTime")) request["processCreationTime"] = arguments.at("processCreationTime");
+			Json message = ControlRequest(connection, request);
+			if (message.value("ok", false))
+			{
+				snapshot = message.value("result", Json::object());
+				const uint64_t frame = snapshot.value("frameId", uint64_t{0});
+				const double time = snapshot.value("timeSeconds", 0.0);
+				const bool ready = snapshot.value("running", false) && snapshot.value("focused", false) && snapshot.value("sessionState", 0) == 5;
+				if (ready && firstFrame != 0 && frame > firstFrame && time > firstTime + 0.4)
+				{
+					Json result = {{"timedOut", false}, {"sessionGeneration", generation}, {"framesPerSecond", (frame - firstFrame) / (time - firstTime)}, {"waitedSeconds", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()}, {"snapshot", snapshot}};
+					return TextResult(result);
+				}
+				if (ready && firstFrame == 0)
+				{
+					firstFrame = frame;
+					firstTime = time;
+				}
+			}
+			else
+			{
+				connection.Close();
+			}
+		}
+		if (std::chrono::steady_clock::now() >= deadline)
+		{
+			return TextResult({{"timedOut", true}, {"sessionGeneration", generation}, {"sessionState", sessionState}, {"waitedSeconds", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()}});
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		if (connection.processId != processId)
+		{
+			for (const Endpoint& endpoint : DiscoverEndpoints())
+			{
+				if (endpoint.processId == processId && endpoint.instanceId == instanceId)
+				{
+					connection.Connect(endpoint);
+					break;
+				}
+			}
+		}
+	}
+}
+
+// submit_timeline with timelinePath: read the authored file here so executors never retype a payload.
+bool LoadTimelinePath(Json& request, Json& error)
+{
+	if (!request.contains("timelinePath")) return true;
+	if (!request.at("timelinePath").is_string())
+	{
+		error = agentxr::protocol::Error("invalid_arguments", "timelinePath must be an absolute path string");
+		return false;
+	}
+	const std::filesystem::path path(agentxr::protocol::WideFromUtf8(request.at("timelinePath").get<std::string>()));
+	if (!path.is_absolute() || request.contains("timeline"))
+	{
+		error = agentxr::protocol::Error("invalid_arguments", "pass either timeline or an absolute timelinePath");
+		return false;
+	}
+	std::ifstream file(path, std::ios::binary);
+	if (!file)
+	{
+		error = agentxr::protocol::Error("invalid_arguments", "timelinePath cannot be read");
+		return false;
+	}
+	try
+	{
+		request["timeline"] = Json::parse(file);
+	}
+	catch (...)
+	{
+		error = agentxr::protocol::Error("invalid_timeline", "timelinePath is not valid JSON");
+		return false;
+	}
+	request.erase("timelinePath");
+	return true;
+}
+
 Json CallXr(const Json& arguments, RuntimeConnection& connection)
 {
 	if (!arguments.is_object() || !arguments.contains("action") || !arguments.at("action").is_string()) return ToolFailure(agentxr::protocol::Error("invalid_arguments", "xr action is required"));
@@ -479,8 +638,15 @@ Json CallXr(const Json& arguments, RuntimeConnection& connection)
 		}
 		if (selected.pipe.empty() || !connection.Connect(selected)) return ToolFailure(agentxr::protocol::Error("runtime_unavailable", "runtime endpoint not found"));
 	}
+	if (action == "wait_session") return WaitSession(arguments, connection, processId, instanceId);
+	if (action == "wait_timeline") return WaitTimeline(arguments, connection);
 	Json request = arguments;
 	request["op"] = action;
+	if (action == "submit_timeline")
+	{
+		Json error;
+		if (!LoadTimelinePath(request, error)) return ToolFailure(error);
+	}
 	const uint32_t boundProcessId = connection.processId;
 	const uint64_t boundProcessCreationTime = connection.processCreationTime;
 	const std::string boundInstanceId = connection.instanceId;
@@ -555,7 +721,7 @@ Json HandleRpc(const Json& request, RuntimeConnection& connection, bool& respond
 		Json properties = Json::object();
 		properties["action"] = Json::object();
 		properties["action"]["type"] = "string";
-		properties["action"]["enum"] = Json::array({"list_processes", "launch_editor", "snapshot", "submit_timeline", "get_report", "get_captures", "cancel_timeline", "capture"});
+		properties["action"]["enum"] = Json::array({"list_processes", "launch_editor", "wait_session", "snapshot", "submit_timeline", "wait_timeline", "timeline_status", "get_report", "get_captures", "cancel_timeline", "capture"});
 		properties["processId"] = Json{{"type", "integer"}};
 		properties["instanceId"] = Json{{"type", "string"}};
 		properties["sessionGeneration"] = Json{{"type", "integer"}};
@@ -567,6 +733,9 @@ Json HandleRpc(const Json& request, RuntimeConnection& connection, bool& respond
 		properties["expectedProjectPath"] = Json{{"type", "string"}};
 		properties["runtimeManifestPath"] = Json{{"type", "string"}};
 		properties["timeline"] = Json{{"type", "object"}};
+		properties["timelinePath"] = Json{{"type", "string"}, {"description", "submit_timeline: absolute path of a timeline JSON file the server reads (instead of timeline)"}};
+		properties["timeoutSeconds"] = Json{{"type", "number"}, {"description", "wait_session/wait_timeline: seconds to block, default 45, max 50; call again while timedOut"}};
+		properties["summary"] = Json{{"type", "boolean"}, {"description", "get_report: counters, haptics and captures only (no frame or action-sync pages)"}};
 		properties["captureDirectory"] = Json{{"type", "string"}, {"description", "submit_timeline: absolute root for timeline.captures PNGs; default %TEMP%/AgentXR/captures"}};
 		Json inputSchema = Json::object();
 		inputSchema["type"] = "object";
